@@ -32,7 +32,7 @@ is not yet implemented (see the S4 gap analysis).
 | DEC-05 | Country = the country of the highest-ranked verified eligible vacancy, pinned before authorization | The offline preparer proposes the country from reviewed inputs. Admission checks that the attestation, package and envelope agree. |
 | DEC-06 | Explicit pool of up to 5 verified vacancies in that country; no wildcard | The preparer, draft helper and trusted admission use the same ceiling. Admission also requires exact targets and rejects wildcard URLs and ids. |
 | DEC-07 | Inventory built from the Fact Registry, CV and authorized local evidence; owner approves any new verified fact | Code drafts, owner approves: `inventory_builder.py` (CLI `ejs.apps.inventory_builder`) writes a draft inventory and a review report. Only entries already verified in the owner's last approved inventory stay `verified: true`. Approval is the manual procedure "Inventory draft and approval" in section 3. |
-| DEC-08 | Automated evidence checks with exceptions; owner reviews the actual evidence and country attestations before authorization | Partly code (F05 detail checks; admission checks live-origin, freshness and hash links). Attestation review is this runbook's procedure. |
+| DEC-08 | Automated evidence checks with exceptions; owner reviews the actual evidence and country attestations before authorization | Code reports, owner reviews: `evidence_review.py` (CLI `ejs.apps.evidence_review`) checks each target's handoff, eligibility package and country attestation and lists every failed check as an exception; it approves and resolves nothing. Admission still enforces live-origin, freshness and hash links. Reviewing the evidence and attestations is the manual procedure "Evidence review report (DEC-08)" in section 3. |
 | DEC-09 | Narrow, time-limited first pilot; expansion only after success evidence, independent QA and explicit owner approval | Procedure. Only a new owner publication can widen scope. |
 
 The pilot country and target list come from the ranked, verified pool (DEC-05/06).
@@ -107,6 +107,68 @@ Use only the owner's own files; never paste them into tasks, logs or GitHub.
    - The pool is at most 5 targets in that country (DEC-06).
    - An execution whose evidence you cannot confirm is left out. It is never "fixed" by
      editing labels or hashes.
+
+### Evidence review report (DEC-08)
+
+The report builder checks mechanically and reports. It never approves, never sets a
+verification flag, never fetches anything, and never infers, paraphrases or resolves a
+fact. Its origin labels and hash checks prove byte integrity of the files you pinned
+only, **not** that the evidence came from the employer. You still do steps 1 and 2 above
+by hand for every target.
+
+1. **Inputs (your own local files, each pinned by its sha256):**
+   - `--envelope`: the envelope draft (`EJS-STANDING-ENVELOPE-1`). Its `inventory_sha256`
+     must equal the inventory pin.
+   - `--inventory`: your approved `inventory.json`. It must pass the eligibility check as a
+     whole.
+   - `--target HANDOFF SHA256 PACKAGE SHA256 [ATTESTATION SHA256]` (one per package
+     directory, at most 5): `handoff.json`, `eligibility.json` and, if present,
+     `country-attestation.json`.
+2. **Run (offline, as yourself, never as root):**
+
+   ```sh
+   OUT="$HOME/ejs-evidence-review-1"  # Example; use a new, empty folder each time.
+   mkdir -m 700 "$OUT"
+   P=~/Local/Projeler/EJS/engine-queue/packages/<execution id with ':' replaced by '~'>
+   python -m ejs.apps.evidence_review \
+     --envelope ~/ejs-draft/envelope.json <sha256> \
+     --inventory ~/ejs-facts/inventory.json <sha256> \
+     --target "$P/handoff.json" <sha256> "$P/eligibility.json" <sha256> \
+              "$P/country-attestation.json" <sha256> \
+     --out "$OUT"
+   ```
+
+   It writes `evidence-review-report.json` (`0600`, never overwriting) and prints only
+   `REPORTED`, its sha256 and the `reviewable` / `not_reviewable` counts, or only
+   `REJECTED` (exit 2; also for any argument error, a wrong or malformed pin, a malformed
+   envelope, package or inventory, or more than 5 targets, with nothing on stderr). It
+   refuses the same output folders as the inventory builder.
+3. **Review the report.** Per target it shows, copied verbatim: employer, ATS tenant,
+   posting and requisition identifiers, URL, origin labels, `observed_at` and its age
+   against the fixed limit, each mandatory line with the result recomputed from your
+   inventory next to the package's own claim, the attestation fields and whether its
+   `target`, `country` and `source_ref` match. `files_to_open` and `owner_must_open` list
+   the exact files (with sha256) you must open. Any entry in `exceptions` makes the target
+   `not_reviewable` and leaves it out of `proposed_pool`. Codes:
+   - Evidence: `evidence_stale`, `evidence_future`, `evidence_time_invalid`,
+     `origin_not_live`, `handoff_malformed`, `handoff_not_bound`, `vacancy_not_found`,
+     `vacancy_identity_mismatch`.
+   - Attestation and country: `attestation_missing`, `attestation_unbound`,
+     `attestation_malformed`, `attestation_target_mismatch`,
+     `attestation_source_ref_mismatch`, `attestation_execution_id_mismatch`,
+     `attestation_not_fresh`, `country_mismatch` (attestation, package and envelope differ).
+   - Mandatory lines: `mandatory_lines_missing`, `mandatory_lines_malformed`,
+     `mandatory_line_duplicate`, `mandatory_line_unknown`, `mandatory_line_unmet`,
+     `mandatory_line_contradictory` (the package's claim differs from the recomputation).
+   - Targets: `duplicate_target`, `duplicate_execution_id`, `duplicate_handoff_rank`,
+     `evidence_text_overlap` (two targets share one `detail_sha256`), `wildcard_target`,
+     `target_invalid`, `target_not_in_envelope`, `package_envelope_mismatch`.
+   - Report level (nothing is proposed): `envelope_target_without_package`,
+     `envelope_target_invalid`, `pool_country_differs_from_envelope`.
+4. **Decide yourself.** An exception is material uncertainty: leave the target out, or fix
+   the evidence at its source and rebuild the package. Never edit a label, hash or claim to
+   clear it. `proposed_pool` and `reviewable` are proposals only; they authorize nothing.
+   Keep the report in the private folder only; never paste it into tasks, logs or GitHub.
 
 ### Inventory draft and approval (DEC-07)
 
@@ -314,3 +376,4 @@ those.
   temporary ledger, never an employer-confirmed application.
 - **Draft helper:** `tests/test_standing_envelope_draft.py`.
 - **Inventory builder (DEC-07):** `tests/test_inventory_builder.py`.
+- **Evidence review report (DEC-08):** `tests/test_evidence_review.py`.
