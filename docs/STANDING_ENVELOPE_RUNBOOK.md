@@ -31,7 +31,7 @@ is not yet implemented (see the S4 gap analysis).
 | DEC-04 | Deterministic eligibility from the verified inventory; missing, unknown, unmet or contradictory facts fail closed | Code: `inventory_eligibility.py` recomputes every mandatory line and ignores the package's own claims. |
 | DEC-05 | Country = the country of the highest-ranked verified eligible vacancy, pinned before authorization | The offline preparer proposes the country from reviewed inputs. Admission checks that the attestation, package and envelope agree. |
 | DEC-06 | Explicit pool of up to 5 verified vacancies in that country; no wildcard | The preparer, draft helper and trusted admission use the same ceiling. Admission also requires exact targets and rejects wildcard URLs and ids. |
-| DEC-07 | Inventory built from the Fact Registry, CV and authorized local evidence; owner approves any new verified fact | Procedure. No inventory builder exists (gap). |
+| DEC-07 | Inventory built from the Fact Registry, CV and authorized local evidence; owner approves any new verified fact | Code drafts, owner approves: `inventory_builder.py` (CLI `ejs.apps.inventory_builder`) writes a draft inventory and a review report. Only entries already verified in the owner's last approved inventory stay `verified: true`. Approval is the manual procedure "Inventory draft and approval" in section 3. |
 | DEC-08 | Automated evidence checks with exceptions; owner reviews the actual evidence and country attestations before authorization | Partly code (F05 detail checks; admission checks live-origin, freshness and hash links). Attestation review is this runbook's procedure. |
 | DEC-09 | Narrow, time-limited first pilot; expansion only after success evidence, independent QA and explicit owner approval | Procedure. Only a new owner publication can widen scope. |
 
@@ -96,7 +96,8 @@ Use only the owner's own files; never paste them into tasks, logs or GitHub.
      Check with `shasum -a 256 handoff.json`.
 3. **`inventory.json`:** every entry used as `met` must be a fact you have verified. New
    facts are approved by you before `verified: true` is set (DEC-07). Nothing may be
-   inferred or paraphrased.
+   inferred or paraphrased. Build and approve it as described in "Inventory draft and
+   approval" below.
 4. **`eligibility.json`:** each mandatory line is listed exactly once, with `met` only where
    the inventory holds the exact text. The engine recomputes this and ignores the claims,
    but an honest `unknown` or `unmet` line means the vacancy is not eligible. Drop it from
@@ -106,6 +107,75 @@ Use only the owner's own files; never paste them into tasks, logs or GitHub.
    - The pool is at most 5 targets in that country (DEC-06).
    - An execution whose evidence you cannot confirm is left out. It is never "fixed" by
      editing labels or hashes.
+
+### Inventory draft and approval (DEC-07)
+
+The builder only drafts. It never sets `verified: true` on a new entry, never edits or
+paraphrases a text, and has no approval step. Approval is this manual procedure.
+
+1. **Inputs (your own local files, each pinned by its sha256):**
+   - `--registry`: the current Fact Registry (`EJS-VERIFIED-FACTS-1`). It must pass the
+     registry check as a whole (all facts verified, fresh within 30 days).
+   - `--proposal`: the CV-derived proposal (`EJS-INVENTORY-PROPOSAL-1`:
+     `schema_version`, `candidate_profile_version`, `cv_sha256`, `entries[]` with `key`,
+     `held`, `requirement_texts`, `source_ref`, `evidence_sha256s`). You write it from the
+     CV yourself; the builder extracts nothing.
+   - `--cv`: the CV file. Its sha256 must equal the proposal's `cv_sha256`.
+   - `--approved-inventory` (optional): your last approved `inventory.json`. To keep an
+     approved entry, repeat it exactly in the proposal with its `evidence_sha256s`; the
+     approved inventory has no evidence digests, so an entry that is not repeated is
+     reported `missing_evidence` and left out.
+   - `--evidence` (repeatable): authorized local evidence files.
+2. **Run (offline, as yourself, never as root):**
+
+   ```sh
+   OUT="$HOME/ejs-inventory-draft-1"  # Example; use a new, empty folder each time.
+   mkdir -m 700 "$OUT"
+   python -m ejs.apps.inventory_builder \
+     --registry ~/ejs-facts/registry.json <sha256> \
+     --proposal ~/ejs-facts/proposal.json <sha256> \
+     --cv ~/ejs-facts/cv.pdf <sha256> \
+     --approved-inventory ~/ejs-facts/inventory.json <sha256> \
+     --evidence ~/ejs-facts/evidence-1.pdf <sha256> \
+     --out "$OUT"
+   ```
+
+   Take each `<sha256>` from `shasum -a 256 <file>` after you have checked the file. The
+   builder writes `inventory-draft.json` and `owner-review-report.json` (`0600`, never
+   overwriting) and prints only `DRAFTED`, the two sha256 digests and per-status counts,
+   or only `REJECTED` (exit 2; also for any argument error, with nothing on stderr and no
+   `--help`). It refuses an output folder that is not yours with mode `0700`,
+   that is inside, equal to or a parent of the approval root, or that is inside the
+   repository.
+3. **Review `owner-review-report.json`.** Each row has `key`, `held`, the exact
+   `requirement_texts`, `source_ref`, `evidence_sha256s`, `origin`, `status` and `reason`:
+   - `already_verified` (owner decision Q1, 2026-11-29, `owner_approved_inventory`): the
+     exact entry (`key`, `held`, `requirement_texts`, `source_ref`) is in your
+     sha256-pinned approved inventory with `verified: true` and a `verified_at` at most
+     30 days old, and the proposal repeats it with non-empty evidence pinned in this run.
+     The draft keeps your entry unchanged.
+   - `needs_owner_approval`: a new entry with pinned evidence. Drafted `verified: false`.
+   - `outdated`: approved more than 30 days ago, or dated in the future. Drafted
+     `verified: false`, `verified_at: null`. Check it again like a new entry.
+   - `contradictory`: a duplicate key, a text that differs from your approved entry, or
+     one text claimed twice. Left out of the draft. Fix the proposal and rebuild.
+   - `missing_evidence`: no evidence, evidence not supplied with `--evidence`/`--cv`, or
+     an approved entry the proposal does not repeat. Checked before the approval match,
+     so it applies to approved entries too: an entry is never `already_verified` with an
+     empty or unpinned `evidence_sha256s`. Left out of the draft. Supply the evidence and
+     rebuild, or drop the entry.
+4. **Approve (manually, in your own editor, on a copy of `inventory-draft.json`):** for
+   each `needs_owner_approval` or `outdated` entry that you have checked against the
+   actual evidence, set `verified: true` and set `verified_at` to the current UTC time.
+   Change nothing else: no text, key, `held` or `source_ref`. For each newly approved
+   `held: true` entry that a package cites, add its `evidence_texts` row (`ref`,
+   `text_sha256`, `entry_key`). Delete any entry you do not approve. The eligibility check
+   rejects an inventory as a whole if any entry is `verified: false`, so an unapproved
+   draft never yields `met`.
+5. **Record:** save the result as your new approved `inventory.json` and note its
+   `shasum -a 256`. Keep the report and the draft in the private folder only; never paste
+   them into tasks, logs or GitHub. Approve each entry again before its `verified_at` is
+   30 days old.
 
 ## 4. Drafting (offline, as yourself)
 
@@ -243,3 +313,4 @@ those.
 - **What an `EMPLOYER_CONFIRMED` in those tests means:** a fake acknowledgement inside a
   temporary ledger, never an employer-confirmed application.
 - **Draft helper:** `tests/test_standing_envelope_draft.py`.
+- **Inventory builder (DEC-07):** `tests/test_inventory_builder.py`.
