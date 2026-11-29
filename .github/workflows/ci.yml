@@ -170,6 +170,8 @@ jobs:
           tests/test_standing_pilot_preparation.py
           tests/test_standing_e2e.py
           tests/test_standing_envelope_draft.py
+          tests/test_inventory_builder.py
+          tests/test_evidence_review.py
 
   mvp01-render-regression:
     runs-on: ubuntu-latest
