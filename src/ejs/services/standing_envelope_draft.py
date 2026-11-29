@@ -125,10 +125,12 @@ def write_draft(directory: Path, envelope_raw: bytes, index_raw: bytes) -> dict[
             raise PermissionError(ERROR) from None
 
 
-def _write_draft_files(dfd: int, records: tuple[bytes, bytes, bytes]) -> dict[str, str]:
+def _write_draft_files(dfd: int, records: tuple[bytes, ...],
+                       names: tuple[str, ...] = FILES) -> dict[str, str]:
     created: list[str] = []
+    _require(len(names) == len(records))
     try:
-        for name, payload in zip(FILES, records):
+        for name, payload in zip(names, records):
             fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600,
                          dir_fd=dfd)
             created.append(name)
@@ -143,7 +145,7 @@ def _write_draft_files(dfd: int, records: tuple[bytes, bytes, bytes]) -> dict[st
                 os.close(fd)
         os.fsync(dfd)
         created = []
-        return {name: hashlib.sha256(payload).hexdigest() for name, payload in zip(FILES, records)}
+        return {name: hashlib.sha256(payload).hexdigest() for name, payload in zip(names, records)}
     finally:
         for name in created:
             try:
