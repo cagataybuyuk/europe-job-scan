@@ -10,9 +10,29 @@ permissions:
 
 jobs:
   static-guards:
+    name: ${{ matrix.revision == 'head' && 'static-guards (exact head)' || 'static-guards' }}
+    strategy: &checkout-revisions
+      fail-fast: false
+      matrix:
+        revision: ${{ fromJSON(github.event_name == 'pull_request' && '["merge", "head"]' || '["merge"]') }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - &checkout-revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.revision == 'head' && github.event.pull_request.head.sha || '' }}
+      - &attest-checkout
+        name: Verify checked-out commit and report tree
+        env:
+          CHECKOUT_REVISION: ${{ matrix.revision }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          expected_sha="$GITHUB_SHA"
+          if [[ "$CHECKOUT_REVISION" == head ]]; then
+            expected_sha="$PR_HEAD_SHA"
+          fi
+          test "$(git rev-parse HEAD)" = "$expected_sha"
+          git show -s --format='commit=%H tree=%T' HEAD
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -77,10 +97,13 @@ jobs:
           grep -q "EJS_FINAL_SUBMIT: 'false'" .github/workflows/gd004-r2-submit-release-gate.yml
           grep -q 'READY_FOR_MANUAL_ENVIRONMENT_REVIEW' src/ejs/apps/github_runner/canary_policy.py
 
-  core-regression:
+  core-regression-tests:
+    name: ${{ matrix.revision == 'head' && 'core-regression (exact head)' || 'core-regression-tests' }}
+    strategy: *checkout-revisions
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - *checkout-revision
+      - *attest-checkout
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -173,10 +196,35 @@ jobs:
           tests/test_inventory_builder.py
           tests/test_evidence_review.py
 
+      - name: Require the native Linux setuid rejection on the exact head
+        if: matrix.revision == 'head'
+        run: |
+          test "$(uname -s)" = Linux
+          fixture_dir="$RUNNER_TEMP/ejs-native-mode"
+          junit="$RUNNER_TEMP/ejs-native-mode.xml"
+          python -m pytest -q --basetemp="$fixture_dir" --junitxml="$junit" \
+            'tests/test_standing_envelope.py::test_root_policy_rejects_file_modes[2468]'
+          python - "$junit" <<'PYTHON'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          cases = ET.parse(sys.argv[1]).findall(".//testcase")
+          if len(cases) != 1 or any(cases[0].find(result) is not None
+                                   for result in ("failure", "error", "skipped")):
+              sys.exit("The native Linux mode test must pass without a skip")
+          PYTHON
+          envelope="$(find "$fixture_dir" -type f -path '*/synthetic-approval/envelope.json')"
+          mode="$(stat -c '%a' -- "$envelope")"
+          printf 'Native Linux test fixture mode: 0o%s\n' "$mode"
+          test "$mode" = 4644
+
   mvp01-render-regression:
+    name: ${{ matrix.revision == 'head' && 'mvp01-render-regression (exact head)' || 'mvp01-render-regression' }}
+    strategy: *checkout-revisions
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - *checkout-revision
+      - *attest-checkout
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -185,9 +233,12 @@ jobs:
         run: python -m pytest -q tests/test_mvp01_render_structure_wait.py
 
   mvp02-network-regression:
+    name: ${{ matrix.revision == 'head' && 'mvp02-network-regression (exact head)' || 'mvp02-network-regression' }}
+    strategy: *checkout-revisions
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - *checkout-revision
+      - *attest-checkout
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -196,9 +247,12 @@ jobs:
         run: python -m pytest -q tests/test_mvp02_network_evidence.py
 
   mvp03-observation-regression:
+    name: ${{ matrix.revision == 'head' && 'mvp03-observation-regression (exact head)' || 'mvp03-observation-regression' }}
+    strategy: *checkout-revisions
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - *checkout-revision
+      - *attest-checkout
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -208,9 +262,12 @@ jobs:
         run: python -m pytest -q tests/test_mvp03_observation_boundaries.py tests/unit/test_smartrecruiters_shadow.py tests/test_mvp03_frame_observation_guard.py tests/test_mvp03_dynamic_render_signals.py tests/test_mvp03_human_handoff_contract.py tests/test_mvp03_captcha_precedence.py tests/test_mvp03_multistep_boundary.py
 
   browser-prefill-regression:
+    name: ${{ matrix.revision == 'head' && 'browser-prefill-regression (exact head)' || 'browser-prefill-regression' }}
+    strategy: *checkout-revisions
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - *checkout-revision
+      - *attest-checkout
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -222,11 +279,14 @@ jobs:
         run: python -m pytest -q tests/unit/test_be1_browser_worker.py tests/unit/test_be2_safe_field_writer.py
 
   upload-e2e-regression:
+    name: ${{ matrix.revision == 'head' && 'upload-e2e-regression (exact head)' || 'upload-e2e-regression' }}
+    strategy: *checkout-revisions
     runs-on: ubuntu-latest
     # Bound the job so a runner stuck after test completion cannot block a PR indefinitely.
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - *checkout-revision
+      - *attest-checkout
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -240,9 +300,12 @@ jobs:
         run: python -m pytest -q tests/unit/test_smartrecruiters_live_inspector.py tests/unit/test_smartrecruiters_live_route.py
 
   gd004-zero-cost-regression:
+    name: ${{ matrix.revision == 'head' && 'gd004-zero-cost-regression (exact head)' || 'gd004-zero-cost-regression' }}
+    strategy: *checkout-revisions
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - *checkout-revision
+      - *attest-checkout
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -264,3 +327,23 @@ jobs:
       - name: Run GD-004 GitHub-hosted Chromium smoke
         run: python -m pytest -q tests/unit/test_gd004_browser.py
 
+  # Keep the required check name and require both revisions of every CI job.
+  core-regression:
+    if: ${{ always() }}
+    needs:
+      - static-guards
+      - core-regression-tests
+      - mvp01-render-regression
+      - mvp02-network-regression
+      - mvp03-observation-regression
+      - browser-prefill-regression
+      - upload-e2e-regression
+      - gd004-zero-cost-regression
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every CI job to succeed
+        env:
+          RESULTS: ${{ join(needs.*.result, ',') }}
+        run: |
+          printf 'CI results: %s\n' "$RESULTS"
+          [[ "$RESULTS" =~ ^success(,success)*$ ]]
