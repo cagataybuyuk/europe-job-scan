@@ -30,6 +30,9 @@ boundary (`bind_guard`). The SmartRecruiters boundary asks again when it decides
 and immediately before the route forwards any write; an unbound boundary denies every POST. A `STOP`
 lookup that fails for any reason other than ENOENT counts as `STOP` present. Manifest expiry is rechecked
 before every guarded point, after an owner wait (the key stays held for the owner) and before every POST.
+After standing re-admission, the guard reads and validates the owner-only runtime switch again, then
+checks `STOP` once more. Revoked or unreadable runtime authority, or `STOP` observed at either check,
+denies the guarded action, including forwarding a CV or application POST.
 
 Standing envelope (W36-02): a submission also needs a valid root-owned standing envelope, pointer and
 eligibility index under `/Library/Application Support/EJS/approval/`. Admission checks them before any

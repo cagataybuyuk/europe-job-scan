@@ -21,14 +21,16 @@ def pin(raw):
 def review_for(world):
     template, registry, snapshot, _, handoff, _ = world.raw()
     form = world.template["form"]
-    observation = dict(schema_version=OBSERVATION_SCHEMA, target=world.template["target"],
-                       source_detail_sha256=world.handoff["candidates"][0]["detail_sha256"],
+    target = world.template["target"]
+    row = next(c for c in world.handoff["candidates"] if c["posting_id"] == target["posting_id"])
+    observation = dict(schema_version=OBSERVATION_SCHEMA, target=target,
+                       source_detail_sha256=row["detail_sha256"],
                        observed_at=form["observed_at"], final_page_observed=True,
                        fields=[{key: value for key, value in field.items()
                                 if key not in ("answer", "canonical_field")} for field in form["fields"]],
                        cv_upload=form["cv_upload"])
     return StandingManifestReview(pin(handoff), pin(encode(observation)), pin(template),
-                                  pin(registry), pin(snapshot), world.inputs["cv"])
+                                  pin(registry), pin(snapshot), world.inputs["cv"], world.qualification_source)
 
 
 @pytest.mark.parametrize("later_page", (False, True))

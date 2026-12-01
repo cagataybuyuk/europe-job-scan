@@ -29,14 +29,20 @@ import os
 from pathlib import Path
 
 from ejs.services.current_fact_approval import MAX_REGISTRY_BYTES
-from ejs.services.detail_verification import LIVE_ORIGIN, SCHEMA_HANDOFF
+from ejs.services.detail_verification import CANDIDATE_FOR_REVIEW_REASONS, LIVE_ORIGIN, SCHEMA_HANDOFF
 from ejs.services.execution_manifest import (
     _HEX_64, _TARGET_KEYS, _exact_object, _reject_constant, _unique_pairs, _utc, _validate_target,
 )
-from ejs.services.inventory_builder import PinnedBytes, _refuse_protected
+from ejs.services.f05_qualification_source import (
+    DETAIL_FILENAME, MAX_DETAIL_BYTES, QualificationSource, read_trusted_qualification_record,
+    verify_qualification_source,
+)
+from ejs.services.inventory_builder import PinnedBytes, _refuse_protected, read_pinned
+from ejs.services.private_source_files import _read_private_sources
 from ejs.services.inventory_eligibility import (
-    _PACKAGE_KEYS, _ROW_KEYS, ATTESTATION_SCHEMA, MATCHING_RULE, MAX_EMPLOYER_EVIDENCE_AGE,
-    MAX_LINES, PACKAGE_SCHEMA, _ATTESTATION_KEYS, _inventory, _line, recompute,
+    ATTESTATION_SCHEMA, MATCHING_RULE, MAX_EMPLOYER_EVIDENCE_AGE, PACKAGE_SCHEMA,
+    _ATTESTATION_KEYS, _DESIGNATED_LINES, _NO_DESIGNATION, _PACKAGE_KEYS, _PACKAGE_OPTIONAL,
+    _ROW_KEYS, _inventory, _line, _load_f05_handoff, _mandatory_lines, recompute,
 )
 from ejs.services import standing_envelope_draft
 from ejs.services.standing_envelope import (
@@ -54,30 +60,30 @@ MAX_JSON_BYTES = MAX_REGISTRY_BYTES
 TARGET_EXCEPTIONS = (
     "attestation_execution_id_mismatch", "attestation_malformed", "attestation_missing",
     "attestation_not_fresh", "attestation_source_ref_mismatch", "attestation_target_mismatch",
-    "attestation_unbound", "country_mismatch", "duplicate_execution_id", "duplicate_handoff_rank",
+    "attestation_unbound", "country_mismatch", "designated_mandatory_lines_invalid",
+    "duplicate_execution_id", "duplicate_handoff_rank",
     "duplicate_target", "evidence_future", "evidence_stale", "evidence_text_overlap",
     "evidence_time_invalid", "handoff_malformed", "handoff_not_bound",
     "mandatory_line_contradictory", "mandatory_line_duplicate", "mandatory_line_unknown",
     "mandatory_line_unmet", "mandatory_lines_malformed", "mandatory_lines_missing",
-    "origin_not_live", "package_envelope_mismatch", "target_invalid", "target_not_in_envelope",
+    "origin_not_live", "package_envelope_mismatch", "qualification_evidence_incomplete", "qualification_evidence_truncated",
+    "target_invalid", "target_not_in_envelope",
     "vacancy_identity_mismatch", "vacancy_not_found", "wildcard_target",
 )
 REPORT_EXCEPTIONS = ("envelope_target_invalid", "envelope_target_without_package",
                      "pool_country_differs_from_envelope")
 
 _ATS = "smartrecruiters"
-_NOTE = ("Report only. The builder approved nothing and verified no provenance. Origin labels "
-         "and sha256 links prove byte integrity of the pinned files only, not that the evidence "
-         "came from the employer. Open every listed file, compare each handoff.json with the "
-         "employer page, and check each country attestation yourself before any authorization.")
-
+_NOTE = ("Report only. This checks qualification evidence against the owner's independently "
+         "published F05 observation. Check each listed file and country attestation before any authorization.")
 
 @dataclass(frozen=True, repr=False)
 class ReviewTarget:
     """One package directory: the F05 handoff, the eligibility package, the attestation."""
-    handoff: PinnedBytes
+    handoff: PinnedBytes | None
     package: PinnedBytes
     attestation: PinnedBytes | None = None
+    qualification_source: QualificationSource | None = None
 
 
 @dataclass(frozen=True, repr=False)
@@ -160,17 +166,12 @@ def _vacancy_row(handoff: object, target: dict) -> dict | None:
     return matches[0] if len(matches) == 1 else None
 
 
-def _lines(row: dict, by_text: dict, package_rows: object, found: set) -> list[dict]:
-    lines = row.get("mandatory_qualification_lines")
-    # An empty list is not "no requirements": F05 may simply have found none.
-    if type(lines) is not list or not lines:
-        found.add("mandatory_lines_missing")
+def _lines(row: dict, by_text: dict, package: dict, found: set, qualifications: list[str]) -> list[dict]:
+    lines, errors = _mandatory_lines(row, package.get(_DESIGNATED_LINES, _NO_DESIGNATION), qualifications)
+    found.update(errors)
+    if not lines:
         return []
-    if len(lines) > MAX_LINES or not all(map(_line, lines)):
-        found.add("mandatory_lines_malformed")
-        return []
-    if len(set(lines)) != len(lines):
-        found.add("mandatory_line_duplicate")
+    package_rows = package["requirements"]
     claims = package_rows if type(package_rows) is list else []
     if len(claims) != len(lines):
         found.add("mandatory_line_contradictory")
@@ -214,7 +215,8 @@ def _attestation(item: ReviewTarget, package: dict, envelope_country: str,
         found.add("attestation_execution_id_mismatch")
     target_match = doc["target"] == package["target"]
     # The evidence reference must be the hash of that exact handoff.json, never free text.
-    source_ref_match = doc["source_ref"] == f"sha256:{item.handoff.sha256}"
+    handoff_pin = item.handoff.sha256 if item.handoff is not None else package["handoff_sha256"]
+    source_ref_match = doc["source_ref"] == f"sha256:{handoff_pin}"
     country_match = country == package["country"] == envelope_country
     if not target_match:
         found.add("attestation_target_mismatch")
@@ -235,13 +237,49 @@ def _attestation(item: ReviewTarget, package: dict, envelope_country: str,
                 source_ref_match=source_ref_match)
 
 
+def _review_package(item: PinnedBytes) -> dict:
+    package = _exact_object(_load(_pinned(item)), _PACKAGE_KEYS, _PACKAGE_OPTIONAL)
+    _require(package["schema_version"] == PACKAGE_SCHEMA)
+    return package
+
+
+def read_review_target(values: list[str], envelope: PinnedBytes) -> ReviewTarget:
+    """Read private inputs. A broken handoff/source pin is diagnosed for its own target."""
+    _require(_digest(values[1]))
+    package = read_pinned(Path(values[2]), values[3])
+    parsed = _review_package(package)
+    handoff = None
+    if values[1] == parsed["handoff_sha256"]:
+        try:
+            handoff = read_pinned(Path(values[0]), values[1])
+        except PermissionError:
+            pass
+    attestation = read_pinned(Path(values[4]), values[5]) if len(values) == 6 else None
+    scope = _record(_pinned(envelope), ENVELOPE_SCHEMA, _ENVELOPE_KEYS)
+    target = parsed["target"]
+    source = None
+    if handoff is not None and _tenant_bound(target) and target in scope["targets"]:
+        try:
+            record = read_trusted_qualification_record(target)
+            path = Path(values[2]).absolute().parent / DETAIL_FILENAME
+            detail, = _read_private_sources(((path, MAX_DETAIL_BYTES),))
+            source = QualificationSource(record, detail)
+        except (OSError, ValueError, TypeError, NotImplementedError):
+            pass
+    return ReviewTarget(handoff, package, attestation, source)
+
+
 def _review_target(item: ReviewTarget, envelope: dict, inventory_sha256: str, by_text: dict,
                    now: datetime) -> tuple[dict, dict]:
     _require(type(item) is ReviewTarget)
-    handoff_raw, package_raw = _pinned(item.handoff), _pinned(item.package)
-    package = _exact_object(_load(package_raw), _PACKAGE_KEYS)
-    _require(package["schema_version"] == PACKAGE_SCHEMA)
-    handoff = _load(handoff_raw)
+    package = _review_package(item.package)
+    handoff_raw = None
+    if item.handoff is not None and item.handoff.sha256 == package["handoff_sha256"]:
+        try:
+            handoff_raw = _pinned(item.handoff)
+        except PermissionError:
+            pass
+    handoff = _load_f05_handoff(handoff_raw) if handoff_raw is not None else None
     found: set[str] = set()
     target = package["target"]
     valid_target = _valid_target(target)
@@ -259,9 +297,9 @@ def _review_target(item: ReviewTarget, envelope: dict, inventory_sha256: str, by
         found.add("package_envelope_mismatch")
     if package["country"] != envelope["country"]:
         found.add("country_mismatch")
-    if package["handoff_sha256"] != item.handoff.sha256:
+    if handoff_raw is None:
         found.add("handoff_not_bound")
-    if not (type(handoff) is dict and handoff.get("schema") == SCHEMA_HANDOFF
+    elif not (type(handoff) is dict and handoff.get("schema") == SCHEMA_HANDOFF
             and handoff.get("function06_eligible") is True and handoff.get("executable") is False
             and handoff.get("submit_authorized") is False):
         found.add("handoff_malformed")
@@ -269,9 +307,10 @@ def _review_target(item: ReviewTarget, envelope: dict, inventory_sha256: str, by
     real = handoff.get("real_evidence") if type(handoff) is dict else None
 
     row = _vacancy_row(handoff, target) if type(target) is dict else None
-    vacancy, observed, lines, rank, detail = None, None, [], None, None
+    vacancy, observed, lines, rank, detail, verified = None, None, [], None, None, None
     if row is None:
-        found.add("vacancy_not_found")
+        if handoff_raw is not None:
+            found.add("vacancy_not_found")
     else:
         rank, detail = row.get("handoff_rank"), row.get("detail_sha256")
         if not (_tenant_bound(target)
@@ -280,7 +319,7 @@ def _review_target(item: ReviewTarget, envelope: dict, inventory_sha256: str, by
                 and row.get("canonical_url") == target.get("apply_url")
                 and _line(row.get("company")) and type(rank) is int and rank > 0
                 and row.get("status") == "candidate_for_review"
-                and row.get("status_reasons") == [] and _digest(detail)):
+                and row.get("status_reasons") == list(CANDIDATE_FOR_REVIEW_REASONS) and _digest(detail)):
             found.add("vacancy_identity_mismatch")
         if row.get("evidence_origin") != LIVE_ORIGIN:
             found.add("origin_not_live")
@@ -291,7 +330,11 @@ def _review_target(item: ReviewTarget, envelope: dict, inventory_sha256: str, by
             found.add("evidence_future")
         elif now - observed > MAX_EMPLOYER_EVIDENCE_AGE:
             found.add("evidence_stale")
-        lines = _lines(row, by_text, package["requirements"], found)
+        verified, error = verify_qualification_source(item.qualification_source, target, row, now)
+        if error is not None:
+            found.add(error)
+        else:
+            lines = _lines(row, by_text, package, found, verified.lines)
         # Copied verbatim from the handoff row; nothing is normalized or inferred.
         vacancy = dict(
             employer=row.get("company"), ats_tenant=row.get("tenant"),
@@ -301,12 +344,15 @@ def _review_target(item: ReviewTarget, envelope: dict, inventory_sha256: str, by
             evidence_origin=row.get("evidence_origin"), observed_at=row.get("observed_at"),
             evidence_age_seconds=(int((now - observed).total_seconds())
                                   if observed is not None else None))
-    if top_origin != LIVE_ORIGIN or real is not True:
+    if handoff_raw is not None and (top_origin != LIVE_ORIGIN or real is not True):
         found.add("origin_not_live")
     attestation = _attestation(item, package, envelope["country"], observed, now, found)
 
-    files = [dict(file="handoff.json", sha256=item.handoff.sha256),
-             dict(file="eligibility.json", sha256=item.package.sha256)]
+    files = [dict(file="eligibility.json", sha256=item.package.sha256)]
+    if handoff_raw is not None:
+        files.insert(0, dict(file="handoff.json", sha256=item.handoff.sha256))
+    if row is not None and verified is not None:
+        files.append(dict(file=DETAIL_FILENAME, sha256=detail))
     if item.attestation is not None:
         files.append(dict(file="country-attestation.json", sha256=item.attestation.sha256))
     entry = dict(execution_id=package["execution_id"], target=target,

@@ -38,6 +38,7 @@ from ejs.services.application_bridge import observe_posting_detail
 from ejs.services.criteria_loader import Criteria
 from ejs.services.discovery import DiscoveryError
 from ejs.services.execution_manifest import validate_apply_url
+from ejs.services.f05_capture_transport import CaptureFrame
 from ejs.services.http_carrier import HttpCarrier
 from ejs.services.suitability import (AUTHORITY as F04_AUTHORITY, ROW_FIELDS, SCHEMA as F04_SCHEMA, evaluate_report,
                                       canon_country, canonical_sha256)
@@ -58,6 +59,10 @@ DETAIL_HOST = "api.smartrecruiters.com"
 APPROVED_CRITERIA_STATUS = "approved_digest_and_rule_version_match"
 MAX_SECTION_LINES = 40
 MAX_LINE = 240
+CANDIDATE_FOR_REVIEW_REASONS = (
+    "f04_verified_apply_candidate_with_bound_active_requisition",
+    "mandatory_qualifications_not_checked_against_verified_candidate_facts",
+)
 
 # Nothing in Function 05 may execute, submit, open a browser, upload a CV or start Function 06.
 AUTHORITY = {"execute": False, "submit": False, "form_access": False, "browser": False, "cv_upload": False,
@@ -345,7 +350,8 @@ def reserve_budget(budget_dir: Path, allowlist: Mapping[str, Any], *, now: Calla
 # ------------------------------------------------------------------------------------------------ requests
 def request_details(allowlist: Mapping[str, Any], carrier: HttpCarrier, *, now: Callable[[], datetime],
                     on_start: Callable[[dict], None] | None = None,
-                    on_finish: Callable[[dict, bytes | None], None] | None = None) -> list[dict[str, Any]]:
+                    on_finish: Callable[[dict, bytes | None], None] | None = None,
+                    take_frame: Callable[[str], CaptureFrame | None] | None = None) -> list[dict[str, Any]]:
     """One GET per allowlisted URL, in allowlist order, through the carrier. Never anything else.
 
     ``on_start`` runs (and must succeed) before each request, ``on_finish`` right after the response arrives and
@@ -403,6 +409,11 @@ def request_details(allowlist: Mapping[str, Any], carrier: HttpCarrier, *, now: 
             entry = carrier.log[-1]
             obs["http_status"], obs["response_bytes"] = entry["status"], entry["bytes"]
         obs["raw"] = box.get("raw")
+        if take_frame is not None and obs["attempted"] == 1:
+            frame = take_frame(target["detail_url"])
+            if (frame is not None and obs["outcome"] == "ok" and obs["http_status"] == 200
+                    and obs["raw"] is not None and frame.declared_bytes == len(obs["raw"])):
+                obs["http_capture"] = frame.record()
         if obs["raw"] is not None:
             obs["response_sha256"] = sha256(obs["raw"]).hexdigest()
         obs["observed_at"] = _iso(finished)
@@ -412,7 +423,8 @@ def request_details(allowlist: Mapping[str, Any], carrier: HttpCarrier, *, now: 
                        "detail_url": target["detail_url"], "outcome": obs["outcome"],
                        "http_status": obs["http_status"], "response_bytes": obs["response_bytes"],
                        "response_sha256": obs["response_sha256"], "requested_at": obs["requested_at"],
-                       "completed_at": obs["observed_at"], "duration_ms": obs["duration_ms"]}, obs["raw"])
+                       "completed_at": obs["observed_at"], "duration_ms": obs["duration_ms"],
+                       **({"http_capture": obs["http_capture"]} if "http_capture" in obs else {})}, obs["raw"])
         obs["facts"] = analyze(obs)
         if obs["raw"] is not None and obs["facts"]["identity"] != "bound":
             halted.add(target["tenant"])                    # invalid, unreadable or unbound: no further requests
@@ -452,13 +464,28 @@ def observations_from_saved(allowlist: Mapping[str, Any], journal: list[Mapping[
 
 
 # ----------------------------------------------------------------------------------------- extraction
+def mandatory_lines_from_qualifications(lines: list[str]) -> list[str]:
+    """Select explicit mandatory lines with the F05 qualification rules."""
+    return [line for line in lines if _MANDATORY.search(line) and not _OPTIONAL.search(line)]
+
+
+def normalize_section_lines(html: str) -> list[str]:
+    """Use F05's existing source projection before applying section limits."""
+    return [" ".join(line.split()) for line in html_to_text(html).split("\n") if line.strip()]
+
+
+def section_is_truncated(lines: list[str]) -> bool:
+    return len(lines) > MAX_SECTION_LINES or any(len(line) > MAX_LINE for line in lines)
+
+
 def extract_sections(data: Mapping[str, Any]) -> dict[str, Any]:
     """Employer wording only. ``jobDescription`` and ``qualifications`` lines verbatim; mandatory lines are those
     with an explicit must/required/mandatory cue and no optional wording. Nothing is paraphrased or inferred."""
     ad = data.get("jobAd")
     sections = ad.get("sections") if isinstance(ad, dict) else None
     out: dict[str, Any] = {"job_description_lines": [], "qualification_lines": [],
-                           "mandatory_qualification_lines": [], "truncated": False}
+                           "mandatory_qualification_lines": [], "truncated": False,
+                           "qualification_lines_truncated": False}
     if not isinstance(sections, dict):
         return out
     for name, key in (("jobDescription", "job_description_lines"), ("qualifications", "qualification_lines")):
@@ -466,12 +493,13 @@ def extract_sections(data: Mapping[str, Any]) -> dict[str, Any]:
         html = section.get("text") if isinstance(section, dict) else None
         if not isinstance(html, str):
             continue
-        lines = [" ".join(line.split()) for line in html_to_text(html).split("\n") if line.strip()]
-        if len(lines) > MAX_SECTION_LINES or any(len(line) > MAX_LINE for line in lines):
+        lines = normalize_section_lines(html)
+        if section_is_truncated(lines):
             out["truncated"] = True
+            if name == "qualifications":
+                out["qualification_lines_truncated"] = True
         out[key] = [line[:MAX_LINE] for line in lines[:MAX_SECTION_LINES]]
-    out["mandatory_qualification_lines"] = [line for line in out["qualification_lines"]
-                                            if _MANDATORY.search(line) and not _OPTIONAL.search(line)]
+    out["mandatory_qualification_lines"] = mandatory_lines_from_qualifications(out["qualification_lines"])
     return out
 
 
@@ -576,8 +604,7 @@ def _verdict(observation: Mapping[str, Any], facts: Mapping[str, Any], entry: Ma
     if reasons:
         return {"status": "incomplete_evidence", "reasons": reasons + notes}
     return {"status": "candidate_for_review", "notes": notes,
-            "reasons": ["f04_verified_apply_candidate_with_bound_active_requisition",
-                        "mandatory_qualifications_not_checked_against_verified_candidate_facts"]}
+            "reasons": list(CANDIDATE_FOR_REVIEW_REASONS)}
 
 
 def verify_details(projection: Any, observations: list[dict[str, Any]], criteria: Criteria, *, criteria_sha256: str,
@@ -728,6 +755,8 @@ def build_handoff(report: Mapping[str, Any]) -> dict[str, Any]:
     out = []
     for position, c in enumerate(keep, 1):
         s = c["reevaluation"]
+        sections = c["sections"] or {}
+        qualifications_truncated = sections.get("qualification_lines_truncated")
         out.append({"handoff_rank": position, "status": c["verdict"]["status"], "status_reasons": c["verdict"]["reasons"],
                     "ats": c["ats"], "region": c["region"], "tenant": c["tenant"], "posting_id": c["posting_id"],
                     "canonical_url": c["canonical_url"], "requisition_id": c["requisition_id"],
@@ -737,7 +766,10 @@ def build_handoff(report: Mapping[str, Any]) -> dict[str, Any]:
                     "decision_label": s["decision_label"] if s else None, "score": s["score"] if s else None,
                     "missing_evidence": s["missing_evidence"] if s else [],
                     "review_flags": s["review_flags"] if s else [],
-                    "mandatory_qualification_lines": (c["sections"] or {}).get("mandatory_qualification_lines", []),
+                    "mandatory_qualification_lines": sections.get("mandatory_qualification_lines", []),
+                    "qualification_lines_truncated": qualifications_truncated,
+                    # Only a section with explicit clipping information can supply source lines.
+                    "qualification_lines": sections.get("qualification_lines", []) if qualifications_truncated is False else [],
                     "candidate_qualification_match": "not_performed_requires_verified_candidate_facts"})
     first = next((c for c in out if c["status"] == "candidate_for_review"), None)
     watch = {k: v for k, v in report.items() if k == lp.WATCHLIST}               # present only when non-empty

@@ -1,0 +1,112 @@
+{
+ "authority": {
+  "browser": false,
+  "cv_upload": false,
+  "execute": false,
+  "form_access": false,
+  "function06_started": false,
+  "label_is_not_authority": true,
+  "submit": false
+ },
+ "candidates": [
+  {
+   "ats": "smartrecruiters",
+   "candidate_qualification_match": "not_performed_requires_verified_candidate_facts",
+   "canonical_url": "https://jobs.smartrecruiters.com/ExampleCo/744000000000001",
+   "classification": "verified_apply_candidate",
+   "company": "ExampleCo",
+   "decision_label": "auto_apply",
+   "detail_sha256": "83505bcf5cd12d47b6c35cd40005ba5dd409d47756c6d5c108c921a33266dd47",
+   "evidence_origin": "live_employer_response",
+   "handoff_rank": 1,
+   "location": "City1",
+   "mandatory_qualification_lines": [
+    "Experience in synthetic reconciliation is required.",
+    "Synthetic processing certificate is mandatory."
+   ],
+   "missing_evidence": [
+    "career_upside_evidence_missing",
+    "scope_evidence_missing"
+   ],
+   "observed_at": "2026-11-17T04:40:00Z",
+   "posting_id": "744000000000001",
+   "region": "global",
+   "requisition_id": "REF001",
+   "review_flags": [],
+   "role": "Senior Business Analyst",
+   "score": 91.5,
+   "status": "candidate_for_review",
+   "status_reasons": [
+    "f04_verified_apply_candidate_with_bound_active_requisition",
+    "mandatory_qualifications_not_checked_against_verified_candidate_facts"
+   ],
+   "tenant": "ExampleCo"
+  }
+ ],
+ "confirmed_incompatible": [],
+ "evidence_origin": "live_employer_response",
+ "executable": false,
+ "first_candidate_for_review": {
+  "ats": "smartrecruiters",
+  "candidate_qualification_match": "not_performed_requires_verified_candidate_facts",
+  "canonical_url": "https://jobs.smartrecruiters.com/ExampleCo/744000000000001",
+  "classification": "verified_apply_candidate",
+  "company": "ExampleCo",
+  "decision_label": "auto_apply",
+  "detail_sha256": "83505bcf5cd12d47b6c35cd40005ba5dd409d47756c6d5c108c921a33266dd47",
+  "evidence_origin": "live_employer_response",
+  "handoff_rank": 1,
+  "location": "City1",
+  "mandatory_qualification_lines": [
+   "Experience in synthetic reconciliation is required.",
+   "Synthetic processing certificate is mandatory."
+  ],
+  "missing_evidence": [
+   "career_upside_evidence_missing",
+   "scope_evidence_missing"
+  ],
+  "observed_at": "2026-11-17T04:40:00Z",
+  "posting_id": "744000000000001",
+  "region": "global",
+  "requisition_id": "REF001",
+  "review_flags": [],
+  "role": "Senior Business Analyst",
+  "score": 91.5,
+  "status": "candidate_for_review",
+  "status_reasons": [
+   "f04_verified_apply_candidate_with_bound_active_requisition",
+   "mandatory_qualifications_not_checked_against_verified_candidate_facts"
+  ],
+  "tenant": "ExampleCo"
+ },
+ "function06_eligible": true,
+ "mode": "function06_handoff_non_executable",
+ "next_step": "owner_review_then_qualification_check_against_verified_candidate_facts",
+ "policy_excluded": [],
+ "prerequisites_before_function_06": [
+  "owner_review_of_this_handoff",
+  "mandatory_qualifications_checked_against_verified_candidate_facts",
+  "fresh_employer_and_mandatory_eligibility_review",
+  "verified_candidate_facts_and_supported_answer_provenance",
+  "observed_application_form",
+  "execution_manifest_validation_and_independent_review",
+  "separate_function_06_authorization"
+ ],
+ "real_evidence": true,
+ "schema": "EJS-F06-HANDOFF-1",
+ "source": {
+  "allowlist_sha256": "ac942b68ac04d7d3707c7365d2c7425b485a7f09f4fdf5fdfd59830c504a0d09",
+  "criteria_sha256": "d3c2390f40404b06ad73d7989b8691640dca89bc78bc86a8821dabd584a5c95e",
+  "criteria_sha256_verified": "d3c2390f40404b06ad73d7989b8691640dca89bc78bc86a8821dabd584a5c95e",
+  "f04_report_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "f04_schema": "EJS-SUITABILITY-1",
+  "lineage": {
+   "f02_projection_sha256": "8291f55b32e0d95d43b664550be9cd3b039db26b50d79a11cc72691946b9d8a0",
+   "f02_source_file_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "policy_version": "SUITABILITY-1.2",
+  "rule_version": "OPPORTUNITY-1.0+K2-test"
+ },
+ "source_report_schema": "EJS-DETAIL-VERIFICATION-1",
+ "submit_authorized": false
+}

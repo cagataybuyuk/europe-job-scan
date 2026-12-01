@@ -32,8 +32,9 @@ from ejs.services.standing_envelope import BatchBinding
 from ejs.services.standing_guard import ERROR, StandingRun, package_name
 from tests.test_execution_manifest import NOW, URL, encode
 from tests.test_policy_application_runtime import PDF, Clock, FakeBrowser
+from ejs.services.f05_qualification_source import qualification_record_name
 from tests.test_standing_admission import (
-    COUNTRY, POLICY, PROFILE, World, handoff_document, package_document,
+    COUNTRY, POLICY, PROFILE, World, handoff_document, source_for,
 )
 from tests.test_standing_envelope import _unsuitable_ancestor
 
@@ -60,15 +61,16 @@ def make_world(*, execution_id: str | None = None, second_target: bool = False) 
                                         "profile-2026-11-16")
         world.snapshot["target"] = deepcopy(target)
         world.handoff = handoff_document(world.template)
+        world.qualification_source = source_for(target)
     if execution_id:
         world.template["execution_id"] = execution_id
     return world
 
 
 def package_files(world: World, generation: int) -> tuple[dict, bytes]:
-    template, registry, snapshot, inventory, handoff, _ = world.raw()
+    template, registry, snapshot, inventory, handoff, package_raw = world.raw()
     attestation = world.attestation_raw(handoff)
-    package = package_document(world.template, inventory, handoff, snapshot, attestation)
+    package = json.loads(package_raw)
     package["generation"] = generation
     manifest = compile_reviewed_manifest(
         template, registry, snapshot, expected_template_sha256=digest(template),
@@ -76,7 +78,7 @@ def package_files(world: World, generation: int) -> tuple[dict, bytes]:
         now=NOW)
     files = dict(policy=POLICY, profile=PROFILE, template=template, registry=registry,
                  inventory=inventory, eligibility=encode(package), snapshot=snapshot,
-                 handoff=handoff, country_attestation=attestation)
+                 handoff=handoff, country_attestation=attestation, qualification_detail=world.qualification_source.detail)
     return files, manifest
 
 
@@ -274,6 +276,8 @@ class Rig:
     def publish(self, generation: int = 3, **envelope_changes) -> None:
         """Owner publication; rewrites the files in place (same root-presented inodes)."""
         records = approval_records(self.worlds, self.packages, generation, **envelope_changes)
+        for world in self.worlds:
+            self.write_source(world.template["target"], world.qualification_source.record)
         for name, raw in zip(("current.json", "envelope.json", "eligibility-index.json"), records):
             path = self.approval / name
             if not path.exists():
@@ -283,6 +287,13 @@ class Rig:
                 stream.truncate(0)
                 stream.write(raw)
             self.view.register(path)
+
+    def write_source(self, target, raw):
+        path = self.approval / qualification_record_name(target)
+        path.parent.mkdir(parents=True, mode=0o755, exist_ok=True)
+        private_write(path, raw, 0o644)
+        self.view.register(path)
+        return path
 
     def regenerate(self, generation: int) -> None:
         """Owner publishes a new generation with re-issued packages for every execution."""
@@ -533,7 +544,7 @@ def test_production_route_forwards_no_read_while_no_guard_is_bound():
 def test_production_route_denies_later_reads_after_a_change(rig, change):
     world, manifest = ready(rig)
     context, browser = production_route()
-    guard = item_guard(engine_queue.runtime_guard(rig.root),
+    guard = item_guard(rig.root, engine_queue.runtime_guard(rig.root),
                        StandingRun(rig.root, rig.cv_dir, manifest, rig.clock))
     browser.bind_guard(guard)
     # Positive control: every read asks the real guard (fresh trusted read) and is forwarded.
@@ -543,6 +554,115 @@ def test_production_route_denies_later_reads_after_a_change(rig, change):
     # Reads after an earlier successful guard: each asks again and none is forwarded.
     assert read_all(context) == [ABORTED] * len(READS)
     assert rig.points == ["network:read"] * (2 * len(READS))
+
+
+@pytest.mark.parametrize("request_kind", ("application", "upload"))
+@pytest.mark.parametrize("change", ("none", "stop-created", "stop-unreadable", "stop-during-runtime-read",
+                                    "runtime-disabled", "runtime-missing", "runtime-malformed", "runtime-unreadable"))
+def test_production_route_rechecks_owner_controls_after_standing_admission(rig, monkeypatch, request_kind, change):
+    _, manifest = ready(rig)
+    context, browser = production_route()
+    standing = StandingRun(rig.root, rig.cv_dir, manifest, rig.clock)
+    browser.bind_guard(item_guard(rig.root, engine_queue.runtime_guard(rig.root), standing))
+    browser.boundary.set_publication("12345678-1234-4abc-8def-123456789abc")
+    if request_kind == "application":
+        browser.boundary.begin_submit()
+        url = browser.boundary.application_url()
+    else:
+        browser.boundary.begin_upload()
+        url = (f"https://jobs.smartrecruiters.com/oneclick-ui/api/company/{'a' * 24}/attachment/resume"
+               "?filename=Synthetic_CV.pdf")
+
+    final_standing_started = threading.Event()
+    owner_done = threading.Event()
+    owner_errors = []
+    read_trusted = standing_guard.read_trusted_batch_sources
+    read_private = engine_queue._read_private
+    lstat = os.lstat
+    stop_path = rig.root / "control" / "STOP"
+    runtime_path = rig.root / "control" / "runtime.json"
+
+    def owner_change():
+        if not final_standing_started.wait(5):
+            return
+        try:
+            if change == "stop-created":
+                rig.stop()
+            elif change == "runtime-disabled":
+                private_write(runtime_path, encode(dict(schema_version=RUNTIME_SCHEMA, final_submit=False)))
+            elif change == "runtime-missing":
+                runtime_path.unlink()
+            elif change == "runtime-malformed":
+                private_write(runtime_path, b"{")
+        except OSError as error:
+            owner_errors.append(error)
+        finally:
+            owner_done.set()
+
+    def stop_lookup(path, *args, **kwargs):
+        if path == stop_path and change == "stop-unreadable" and owner_done.is_set():
+            raise OSError(errno.EIO, "synthetic STOP lookup failure")
+        return lstat(path, *args, **kwargs)
+
+    def runtime_read(path, limit):
+        if path == runtime_path and owner_done.is_set():
+            if change == "runtime-unreadable":
+                raise OSError(errno.EIO, "synthetic runtime read failure")
+            if change == "stop-during-runtime-read":
+                raw = read_private(path, limit)
+                rig.stop()
+                return raw
+        return read_private(path, limit)
+
+    def read_sources():
+        if rig.points[-1] == "network:forward":
+            # The initial runtime check already passed. Synchronize the change
+            # with the final standing read, before transport is authorized.
+            final_standing_started.set()
+            assert owner_done.wait(5) and not owner_errors
+        return read_trusted()
+
+    monkeypatch.setattr(standing_guard, "read_trusted_batch_sources", read_sources)
+    monkeypatch.setattr(engine_queue, "_read_private", runtime_read)
+    monkeypatch.setattr(os, "lstat", stop_lookup)
+    route = _Route("POST", url, False, "fetch")
+    owner = threading.Thread(target=owner_change)
+    owner.start()
+    try:
+        context.handler(route)
+    finally:
+        owner.join(6)
+    assert final_standing_started.is_set() and owner_done.is_set() and not owner_errors and not owner.is_alive()
+    assert rig.points == [f"network:{request_kind}", "network:forward"]
+    assert route.events == (FORWARDED if change == "none" else ABORTED)
+    if change == "stop-during-runtime-read":
+        assert stop_path.exists()
+
+
+@pytest.mark.parametrize("point,expected", (("network:upload", "Released"),
+                                           ("network:submit", "Submitted / Unconfirmed")))
+def test_runtime_revocation_during_standing_read_preserves_ledger(rig, monkeypatch, point, expected):
+    world, manifest = ready(rig)
+    runtime_path = rig.root / "control" / "runtime.json"
+    read_trusted = standing_guard.read_trusted_batch_sources
+
+    def read_sources():
+        if rig.points and rig.points[-1] == point:
+            private_write(runtime_path, encode(dict(schema_version=RUNTIME_SCHEMA, final_submit=False)))
+        return read_trusted()
+
+    monkeypatch.setattr(standing_guard, "read_trusted_batch_sources", read_sources)
+    (report,), _ = rig.run()
+    assert report.status == ("BLOCKED" if expected == "Released" else "SUBMITTED_UNCONFIRMED")
+    assert rig.status(world) == expected
+    assert rig.browsers[0].clicks == 0
+    assert f"effect:{point.split(':')[1]}" not in rig.log
+
+    private_write(runtime_path, encode(dict(schema_version=RUNTIME_SCHEMA, final_submit=True)))
+    rig.enqueue(manifest, "retry.json")
+    (retry,), _ = rig.run()
+    assert retry.code == "ENGINE_DUPLICATE_EXECUTION_ID"
+    assert len(rig.browsers) == 1 and rig.status(world) == expected
 
 
 class RouteBrowser(NetBrowser):

@@ -165,6 +165,8 @@ jobs:
           python -m pytest -q -rs --basetemp="$RUNNER_TEMP/ejs-standing-pytest"
           tests/test_standing_envelope.py
           tests/test_standing_admission.py
+          tests/test_route_b_admission.py
+          tests/test_aiw132_r5.py
           tests/test_standing_guard.py
           tests/test_standing_manifest_preparation.py
           tests/test_standing_pilot_preparation.py
