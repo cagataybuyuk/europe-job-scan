@@ -14,7 +14,7 @@ from ejs.services.standing_pilot_preparation import (
 from ejs.services.standing_guard import _PACKAGE_FILES
 from ejs.services.standing_pilot_bundle import ERROR as BUNDLE_ERROR, build_pilot_review_bundle
 from tests.test_execution_manifest import NOW, encode
-from tests.test_standing_admission import POLICY, PROFILE, attestation_document, digest
+from tests.test_standing_admission import POLICY, PROFILE, attestation_document, digest, source_for
 from tests.test_standing_guard import EXPIRES, ISSUED, make_world
 from tests.test_standing_guard import rig  # noqa: F401 - pytest fixture
 from tests.test_standing_manifest_preparation import pin, review_for
@@ -26,7 +26,11 @@ def pilot_review(*, first_is_eligible=True, first_country="NL", second_country="
     first_row = first.handoff["candidates"][0]
     first_row["company"] = "Example Display Company GmbH"
     if not first_is_eligible:
-        first_row["mandatory_qualification_lines"].append("Unknown synthetic qualification")
+        line = "Unknown synthetic qualification required"
+        first_row["qualification_lines"].append(line)
+        first_row["mandatory_qualification_lines"].append(line)
+        first.qualification_source = source_for(first.template["target"], first_row["qualification_lines"])
+        first_row["detail_sha256"] = digest(first.qualification_source.detail)
     second_row = second.handoff["candidates"][0]
     second_row.update(handoff_rank=2, company=first_row["company"])
     first.handoff["candidates"].append(second_row)
@@ -89,7 +93,9 @@ def stage_in_test_queue(rig, draft):
         path.chmod(0o644)
         rig.view.register(path)
     for rank, item in enumerate(draft.packages, 1):
-        inputs = vars(item.inputs) | vars(item.evidence)
+        source = item.evidence.qualification_source
+        rig.write_source(item.ranked_target.target, source.record)
+        inputs = vars(item.inputs) | vars(item.evidence) | {"qualification_detail": source.detail}
         rig.write_package(item.execution_id, {key: inputs[key] for key, _, _ in _PACKAGE_FILES})
         rig.enqueue(item.inputs.manifest, f"{rank:02d}.json")
 
@@ -141,7 +147,9 @@ def test_review_zip_is_reproducible_and_contains_only_exact_private_draft_files(
     assert build_pilot_review_bundle(draft, now=NOW) == raw
     with ZipFile(io.BytesIO(raw)) as archive:
         entries = {entry.filename: entry for entry in archive.infolist()}
-        assert len(entries) == 24
+        assert len(entries) == 26
+        assert sum(name.endswith("/qualification-detail.json") for name in entries) == 2
+        assert not any(name.endswith("/observation.json") for name in entries)
         assert all(entry.external_attr >> 16 & 0o777 == 0o600 for entry in entries.values())
         assert not any(name.startswith(("inbox/", "control/")) or name.endswith(".pdf") for name in entries)
         assert archive.read("approval-draft/current.json") == draft.approval_draft.pointer

@@ -26,7 +26,7 @@ from ejs.services.inventory_builder import PinnedBytes
 from ejs.services.inventory_eligibility import MAX_EMPLOYER_EVIDENCE_AGE
 from tests.test_execution_manifest import NOW, OBSERVED, encode
 from tests.test_standing_admission import (
-    LINES, World, attestation_document, handoff_document, inventory_document, package_document,
+    LINES, World, attestation_document, handoff_document, inventory_document, package_document, source_for,
 )
 
 
@@ -58,9 +58,9 @@ class Case:
         for n in range(1, count + 1):
             template = _template(world.template, n)
             handoff = handoff_document(template)
-            handoff["candidates"][0].update(handoff_rank=n, detail_sha256=str(n) * 64)
+            handoff["candidates"][0].update(handoff_rank=n)
             self.items.append(dict(template=template, handoff=handoff, attestation=None,
-                                   package_edit=None, attest=True))
+                                   package_edit=None, attest=True, source=source_for(template["target"])))
         self.envelope = json.loads(world.build()[0].envelope)
         self.envelope["targets"] = [deepcopy(item["template"]["target"]) for item in self.items]
         self.envelope_inventory_pin = None
@@ -94,7 +94,8 @@ class Case:
             envelope=pinned("envelope", envelope), inventory=pinned("inventory", inventory),
             targets=tuple(ReviewTarget(
                 handoff=pinned(f"handoff{i}", handoff), package=pinned(f"package{i}", package),
-                attestation=pinned(f"attestation{i}", attestation) if attestation else None)
+                attestation=pinned(f"attestation{i}", attestation) if attestation else None,
+                qualification_source=self.items[i]["source"])
                 for i, (handoff, package, attestation) in enumerate(targets)))
 
 
@@ -142,20 +143,19 @@ def test_exact_synthetic_pool_is_reviewable_and_proposed_in_rank_order():
     assert attestation["target_match"] and attestation["country_match"]
     assert attestation["source_ref_match"] and attestation["fields"]["country"] == "NL"
     assert [item["file"] for item in first["files_to_open"]] == [
-        "handoff.json", "eligibility.json", "country-attestation.json"]
+        "handoff.json", "eligibility.json", "qualification-detail.json", "country-attestation.json"]
     assert {item["file"] for item in doc["owner_must_open"]} >= {
         "inventory.json", "handoff.json", "eligibility.json", "country-attestation.json"}
-    assert "byte integrity" in doc["note"] and "employer page" in doc["note"]
+    assert "independently published F05 observation" in doc["note"]
 
 
 def test_the_package_claim_never_decides_the_result():
     case = Case()
     # The package claims met for a line the inventory does not hold: recomputation says unknown.
-    case.items[0]["handoff"]["candidates"][0]["mandatory_qualification_lines"] = [
-        "Synthetic requirement C: not in the inventory", LINES[1]]
+    unknown = "Synthetic requirement C: required skill absent from the inventory"
+    _set_qualifications(case, [unknown, LINES[1]])
     case.items[0]["package_edit"] = lambda p: p["requirements"].__setitem__(
-        0, dict(text="Synthetic requirement C: not in the inventory", result="met",
-                inventory_key="synthetic.language.a"))
+        0, dict(text=unknown, result="met", inventory_key="synthetic.language.a"))
     row = report(case)["targets"][0]["mandatory_lines"][0]
     assert row["recomputed_result"] == "unknown" and row["inventory_key"] is None
     assert row["package_claim"]["result"] == "met"
@@ -165,6 +165,13 @@ def test_the_package_claim_never_decides_the_result():
 
 def _row(case, i=0):
     return case.items[i]["handoff"]["candidates"][0]
+
+
+def _set_qualifications(case, lines):
+    item = case.items[0]
+    item["source"] = source_for(item["template"]["target"], lines)
+    _row(case).update(qualification_lines=list(lines), mandatory_qualification_lines=list(lines),
+                      detail_sha256=digest(item["source"].detail))
 
 
 def _attest(case, i=0, **changes):
@@ -203,12 +210,11 @@ MUTATIONS = {
         package_edit=lambda p: p.update(country="DE")),
     "mandatory_lines_missing": lambda c: _row(c).update(mandatory_qualification_lines=[]),
     "mandatory_lines_malformed": lambda c: _row(c).update(mandatory_qualification_lines=[" padded "]),
-    "mandatory_line_duplicate": lambda c: _row(c).update(
-        mandatory_qualification_lines=[LINES[0], LINES[0]]),
-    "mandatory_line_unknown": lambda c: _row(c).update(
-        mandatory_qualification_lines=[LINES[0], "Synthetic requirement C: not in the inventory"]),
-    "mandatory_line_unmet": lambda c: _row(c).update(
-        mandatory_qualification_lines=[LINES[0], "Synthetic requirement Z: synthetic licence mandatory"]),
+    "mandatory_line_duplicate": lambda c: _set_qualifications(c, [LINES[0], LINES[0]]),
+    "mandatory_line_unknown": lambda c: _set_qualifications(
+        c, [LINES[0], "Synthetic requirement C: required skill absent from the inventory"]),
+    "mandatory_line_unmet": lambda c: _set_qualifications(
+        c, [LINES[0], "Synthetic requirement Z: synthetic licence mandatory"]),
     "mandatory_line_contradictory": lambda c: c.items[0].update(
         package_edit=lambda p: p["requirements"][1].update(result="unknown")),
     "mandatory_line_contradictory/missing-row": lambda c: c.items[0].update(
@@ -370,10 +376,18 @@ def test_control_missing_attestation_is_never_guessed(monkeypatch):
 
 # --- whole-run rejections ----------------------------------------------------------------------
 
-@pytest.mark.parametrize("name", ("envelope", "inventory", "handoff0", "package0", "attestation0",
-                                  "handoff1"))
+@pytest.mark.parametrize("name", ("envelope", "inventory", "package0", "attestation0"))
 def test_any_hash_pin_mismatch_rejects(name):
     rejected(Case().inputs({name: "0" * 64}))
+
+
+@pytest.mark.parametrize("index", (0, 1))
+def test_handoff_pin_mismatch_rejects_only_its_target(index):
+    raw = build_evidence_review(Case().inputs({f"handoff{index}": "0" * 64}), now=NOW)
+    targets = json.loads(raw)["targets"]
+    assert targets[index]["status"] == "not_reviewable"
+    assert "handoff_not_bound" in targets[index]["exceptions"]
+    assert targets[1 - index]["status"] == "reviewable"
 
 
 @pytest.mark.parametrize("pin", ("", "A" * 64, "0" * 63, None, SECRET))
@@ -560,7 +574,7 @@ class _FrozenClock:
         return NOW
 
 
-def _cli_files(tmp_path, case):
+def _cli_files(tmp_path, case, monkeypatch=None):
     folder = tmp_path / "inputs"
     folder.mkdir()
     envelope, inventory, targets = case.raws()
@@ -571,17 +585,27 @@ def _cli_files(tmp_path, case):
 
     args = ["--envelope", *put("envelope.json", envelope),
             "--inventory", *put("inventory.json", inventory)]
+    records = {}
     for i, (handoff, package, attestation) in enumerate(targets):
-        values = put(f"handoff-{i}.json", handoff) + put(f"eligibility-{i}.json", package)
+        target_folder = folder / str(i)
+        target_folder.mkdir(mode=0o700)
+        source = case.items[i]["source"]
+        (target_folder / "qualification-detail.json").write_bytes(source.detail)
+        (target_folder / "qualification-detail.json").chmod(0o600)
+        records[case.items[i]["template"]["target"]["posting_id"]] = source.record
+        values = put(f"{i}/handoff.json", handoff) + put(f"{i}/eligibility.json", package)
         if attestation:
-            values += put(f"attestation-{i}.json", attestation)
+            values += put(f"{i}/attestation.json", attestation)
         args += ["--target", *values]
+    if monkeypatch is not None:
+        monkeypatch.setattr(evidence_review, "read_trusted_qualification_record",
+                            lambda target: records[target["posting_id"]])
     return args
 
 
 def test_cli_prints_digest_and_counts_only(out, tmp_path, capsys, monkeypatch):
     monkeypatch.setattr(review_cli, "datetime", _FrozenClock)
-    args = _cli_files(tmp_path, Case()) + ["--out", str(out)]
+    args = _cli_files(tmp_path.resolve(), Case(), monkeypatch) + ["--out", str(out)]
     assert review_cli.main(args) == 0
     captured = capsys.readouterr()
     printed = json.loads(captured.out)
@@ -598,7 +622,7 @@ def test_cli_accepts_a_target_without_attestation_and_reports_it(out, tmp_path, 
     monkeypatch.setattr(review_cli, "datetime", _FrozenClock)
     case = Case(1)
     case.items[0]["attest"] = False
-    assert review_cli.main(_cli_files(tmp_path, case) + ["--out", str(out)]) == 0
+    assert review_cli.main(_cli_files(tmp_path.resolve(), case, monkeypatch) + ["--out", str(out)]) == 0
     assert json.loads(capsys.readouterr().out)["counts"] == {"reviewable": 0, "not_reviewable": 1}
     doc = json.loads((out / FILES[0]).read_bytes())
     assert doc["targets"][0]["exceptions"] == ["attestation_missing"]
@@ -666,7 +690,8 @@ def _binder_accepts(case: Case, index: int) -> bool:
     item = case.items[index]
     try:
         inventory_eligibility._employer_vacancy(encode(item["handoff"]),
-                                                deepcopy(item["template"]["target"]), NOW)
+                                                deepcopy(item["template"]["target"]), NOW,
+                                                qualification_source=item["source"])
     except PermissionError:
         return False
     return True
@@ -711,6 +736,7 @@ def test_trailing_slash_url_is_accepted_like_the_binder():
     case = Case(1)
     target = case.items[0]["template"]["target"]
     target["apply_url"] += "/"
+    case.items[0]["source"] = source_for(target)
     case.envelope["targets"][0]["apply_url"] = target["apply_url"]
     case.items[0]["handoff"]["candidates"][0]["canonical_url"] = target["apply_url"]
     accepted = _binder_accepts(case, 0)
@@ -743,5 +769,5 @@ def test_mutation_disabling_the_tenant_binding_hides_the_exception(monkeypatch):
     _retenant(case, 0, "ExampleCo", "OtherTenant")
     monkeypatch.setattr(evidence_review, "_tenant_bound", evidence_review._valid_target)
     doc = report(case)
-    assert doc["targets"][0]["exceptions"] == [] and doc["exceptions"] == []
-    assert pool_ids(doc) == ["744000000000001"]
+    assert doc["targets"][0]["exceptions"] == ["qualification_evidence_incomplete"]
+    assert doc["exceptions"] == [] and pool_ids(doc) == []

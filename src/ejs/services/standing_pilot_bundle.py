@@ -35,7 +35,8 @@ def _review_entries(draft: PilotDraft, now: datetime) -> dict[str, bytes]:
         indexed[item.execution_id] = hashlib.sha256(item.inputs.eligibility).hexdigest()
         entries[f"manifest-drafts/{ordinal:02d}.json"] = item.inputs.manifest
         folder = f"packages/{package_name(decision.execution_id)}"
-        inputs = vars(item.inputs) | vars(item.evidence)
+        inputs = (vars(item.inputs) | vars(item.evidence)
+                  | {"qualification_detail": item.evidence.qualification_source.detail})
         for key, filename, _ in _PACKAGE_FILES:
             entries[f"{folder}/{filename}"] = inputs[key]
     _require(json.loads(approval.eligibility_index)["entries"] == indexed

@@ -102,19 +102,53 @@ Use only the owner's own files; never paste them into tasks, logs or GitHub.
    the inventory holds the exact text. The engine recomputes this and ignores the claims,
    but an honest `unknown` or `unmet` line means the vacancy is not eligible. Drop it from
    the pool.
+   - If F05 produced an explicitly empty `mandatory_qualification_lines` list, the owner can
+     supply `designated_mandatory_lines` in `EJS-BATCH-ELIGIBILITY-1`. Select a nonempty list of
+     unique lines from that same row's `qualification_lines`, then list them in `requirements`
+     in the same order. The input text must match the handoff text exactly, including Unicode
+     and whitespace. The inventory recomputation still uses `EJS-INVENTORY-EXACT-1`.
+   - The local `draft_eligibility_package` helper accepts an explicit owner selection. The
+     package can be reviewed through DEC-08 and remains bound by the existing eligibility index
+     and handoff hashes. A missing or truncated qualification source, a nonempty extracted
+     mandatory list, or a row lacking the exact F05 `candidate_for_review` verdict blocks this
+     path. Keep existing handoff evidence at its original bytes.
+   - Admission needs an independently published F05 observation and the original private
+     `qualification-detail.json` bytes. Both consumers re-extract the complete qualification section
+     and its mandatory lines from those bytes. Missing or inconsistent proof reports
+     `qualification_evidence_incomplete`. Known clipping reports `qualification_evidence_truncated`.
+     Preserve the original bytes of unsupported or legacy evidence.
 5. **Choosing the pool:**
    - The country is the country of the highest-ranked verified eligible vacancy (DEC-05).
    - The pool is at most 5 targets in that country (DEC-06).
    - An execution whose evidence you cannot confirm is left out. It is never "fixed" by
      editing labels or hashes.
 
+### Independent F05 capture
+
+The owner must run the reviewed F05 collector in a trusted session where the package preparer cannot
+modify the code, inputs, journal, or original response. Use the existing authorized allowlist digest and
+the same canonical single-use budget. Same-UID file modes alone do not provide independence. Before
+sharing copies, retain the allowlist pin and `capture_receipt_sha256(journal_bytes, sequence=..., api_url=...)`
+from the protected, completed original journal. The receipt binds the run header, exact start/finish pair
+and run completion. Treat an archive and pins made together after sharing as unproven.
+
+The offline `build_qualification_source_record` helper compares the protected pins against the original
+allowlist, journal, evidence manifest and exact raw detail. Supply the exact manifest target and UTC
+review time. Use only the independently retained pins. The helper returns bytes for review and writes
+nothing. Preserve the original capture files. The owner uses the existing stopped-engine publication
+procedure to publish those exact bytes below the fixed approval root at `qualification_record_name(target)`.
+Stage and compare bytes before atomic rename. The observation and its ancestors must be root-owned and
+pass the existing safe-mode, ACL and single-link checks. This observation is separate from standing and
+runtime authorization. Keep the shared raw copy at `qualification-detail.json` alongside `eligibility.json`
+with the package's existing private file policy (0700 directory, 0600 file).
+
 ### Evidence review report (DEC-08)
 
 The report builder checks mechanically and reports. It never approves, never sets a
 verification flag, never fetches anything, and never infers, paraphrases or resolves a
-fact. Its origin labels and hash checks prove byte integrity of the files you pinned
-only, **not** that the evidence came from the employer. You still do steps 1 and 2 above
-by hand for every target.
+fact. It checks the qualification source against the protected owner observation and reports
+its findings. The owner still establishes the original live capture and separately reviews the country
+attestation for each target.
 
 1. **Inputs (your own local files, each pinned by its sha256):**
    - `--envelope`: the envelope draft (`EJS-STANDING-ENVELOPE-1`). Its `inventory_sha256`
@@ -123,7 +157,8 @@ by hand for every target.
      whole.
    - `--target HANDOFF SHA256 PACKAGE SHA256 [ATTESTATION SHA256]` (one per package
      directory, at most 5): `handoff.json`, `eligibility.json` and, if present,
-     `country-attestation.json`.
+     `country-attestation.json`. The reader also opens the fixed root observation and the private
+     `qualification-detail.json` next to that package. Neither has a CLI override.
 2. **Run (offline, as yourself, never as root):**
 
    ```sh
@@ -140,8 +175,9 @@ by hand for every target.
 
    It writes `evidence-review-report.json` (`0600`, never overwriting) and prints only
    `REPORTED`, its sha256 and the `reviewable` / `not_reviewable` counts, or only
-   `REJECTED` (exit 2; also for any argument error, a wrong or malformed pin, a malformed
-   envelope, package or inventory, or more than 5 targets, with nothing on stderr). It
+   `REJECTED` (exit 2 for argument or general input errors, including malformed bound handoff JSON,
+   without printing private inputs). An unbound handoff or missing qualification proof for a valid
+   package target is reported for that target and leaves other targets available for review. It
    refuses the same output folders as the inventory builder.
 3. **Review the report.** Per target it shows, copied verbatim: employer, ATS tenant,
    posting and requisition identifiers, URL, origin labels, `observed_at` and its age
@@ -159,7 +195,10 @@ by hand for every target.
      `attestation_not_fresh`, `country_mismatch` (attestation, package and envelope differ).
    - Mandatory lines: `mandatory_lines_missing`, `mandatory_lines_malformed`,
      `mandatory_line_duplicate`, `mandatory_line_unknown`, `mandatory_line_unmet`,
-     `mandatory_line_contradictory` (the package's claim differs from the recomputation).
+     `mandatory_line_contradictory` (the package's claim differs from the recomputation),
+     `designated_mandatory_lines_invalid` (designation conflicts with the row's extraction
+     state or its exact qualification source), `qualification_evidence_incomplete` (qualification source
+     or extraction cannot establish completeness), and `qualification_evidence_truncated` (known clipping).
    - Targets: `duplicate_target`, `duplicate_execution_id`, `duplicate_handoff_rank`,
      `evidence_text_overlap` (two targets share one `detail_sha256`), `wildcard_target`,
      `target_invalid`, `target_not_in_envelope`, `package_envelope_mismatch`.
@@ -299,8 +338,8 @@ sudo mv -f "$D/.current.json.new"           "$D/current.json"
 stat -f '%Su:%Sg %Lp %l %N' "$D" "$D"/*.json; ls -le "$D"
 ```
 
-Each rename is atomic. The engine reads three files, and the pointer pins the other two
-by hash. Between renames, any admission sees a pointer that does not match and **denies**.
+Each rename is atomic. In the standing approval triplet the pointer pins the other two
+files by hash. The independent F05 observation is read separately. Between renames, any admission sees a pointer that does not match and **denies**.
 It never admits a mixed set. This is why the pointer is renamed last, and why publication
 happens with `STOP` present and the engine idle: a denial after `mark_started` leaves
 `SUBMITTED_UNCONFIRMED`.

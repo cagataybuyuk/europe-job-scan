@@ -77,6 +77,26 @@ reviewed priority. A test (`test_priority_order_wins_over_the_w2_score_sort`) pi
    `evidence_origin`: `live_employer_response` (real, `function06_eligible: true`) or `offline_replay_synthetic` (never
    real evidence, `function06_eligible: false`, next step says so).
 
+### Route B standing admission (AIW-132)
+
+Standing eligibility and evidence review require `candidate_for_review` with the exact two F05
+reason codes in producer order. `[]`, extra reasons, and incomplete rows are rejected, including
+synthetic fixtures. F05's finite display scores can be read in the `score` fields of `candidates`
+and `first_candidate_for_review`. Admission does not use these scores.
+
+The handoff schema stays `EJS-F06-HANDOFF-1`. Each row carries `qualification_lines` from the existing
+F05 section extractor and a `qualification_lines_truncated` flag for the qualification section.
+Standing eligibility and evidence review compare the handoff to the exact HTTP detail bytes and an
+independently published owner observation. The owner's protected record binds the live capture identity,
+HTTP framing, byte count, and raw digest. The consumers independently extract the full ordered qualification
+section from those bytes before the 40-line and 240-character limits, then reproduce the mandatory lines
+using the existing F05 rule. Known clipping reports `qualification_evidence_truncated`. Missing, unproven
+or inconsistent evidence reports `qualification_evidence_incomplete`. Job description clipping leaves an
+intact qualification section usable. Owner designation requires a verified empty F05 extraction, verbatim
+text from the same row, an independently pinned package, and verified inventory matches.
+Keep legacy handoffs and captures unchanged. A legacy archive alone cannot establish the required proof.
+See [the standing envelope runbook](STANDING_ENVELOPE_RUNBOOK.md).
+
 ### Geographic scope and versioned evidence (SUITABILITY-1.2)
 
 For new live runs, `prepare` must receive explicit `--pilot-country ISO2` arguments
@@ -117,6 +137,22 @@ requires new lineage and review, not reuse of an earlier approval.
   request, `attempt_finished` right after the response with actual HTTP status, request time, completion time, duration,
   byte count and SHA-256 of the body; the raw body is stored immediately, before analysis. An interruption leaves a started
   record without a finished one (uncertain) and the evidence collected so far.
+
+### HTTP capture evidence for Route B
+
+F05 uses the existing authorized HTTPS GET and single-use budget. The live transport accepts only HTTP/1.0
+or HTTP/1.1 final `200` responses with a single positive decimal Content-Length at most 1,000,000 bytes.
+It checks the original protocol token and framing before a bounded read, then requires the actual length to
+match. Transfer-Encoding, range responses, non-identity encoding, malformed framing, early EOF and interrupted
+reads cannot produce capture evidence. A JSON prefix or a digest alone never counts as a capture.
+
+`capture_run_id` identifies a measured run. Its journal finish event and manifest entry retain
+`EJS-F05-HTTP-CAPTURE-1`, the original HTTP version, framing, declared bytes, measured bytes and raw digest.
+The attempt is keyed by run and allowlist sequence, with the exact API URL and UTC completion captured.
+The owner records the attempt receipt digest from the completed journal before exposing it to package writers.
+A replay, old archive without the independently retained receipt, or a half-written attempt cannot be published
+as independently observed evidence. The approval root is never written by F05.
+See [the separate owner capture procedure](STANDING_ENVELOPE_RUNBOOK.md#independent-f05-capture).
 
 ### Evidence preservation
 

@@ -1,0 +1,788 @@
+"""R5 acceptance for genuine F05 code paths, entirely synthetic and offline."""
+
+from contextlib import ExitStack
+from copy import deepcopy
+from dataclasses import replace
+from datetime import timedelta
+from html import escape
+import io
+import json
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+
+from ejs.apps.evidence_review import __main__ as review_cli
+from ejs.services import detail_verification as dv, inventory_eligibility, standing_guard
+from ejs.services.f05_capture_transport import (
+    CaptureFramingError, DetailResponse, F05CaptureTransport, _DetailConnection,
+)
+from ejs.services.f05_qualification_source import (
+    DETAIL_FILENAME, INCOMPLETE, QualificationSource,
+    build_qualification_source_record, capture_receipt_sha256, qualification_record_name,
+)
+from tests import test_function05_detail_verification as f05
+from tests.test_function05_detail_verification import files  # noqa: F401
+from tests.test_route_b_admission import (
+    DESIGNATED_LINES, assert_denied, evidence_report, route_world, set_package,
+)
+from tests.test_standing_admission import (
+    LINES, NOW, OBSERVED, World, admit, digest, encode, package_document, reject, source_for,
+)
+from tests.test_standing_guard import rig, make_world, private_write  # noqa: F401
+
+
+class _Socket(io.BytesIO):
+    """Wire fixture only. Real HTTPResponse parsing without a socket."""
+
+    def __init__(self, raw, timeout=False):
+        super().__init__(raw)
+        self.timeout = timeout
+
+    def makefile(self, *args, **kwargs):
+        return self
+
+    def read(self, size=-1):
+        if self.timeout:
+            raise TimeoutError("synthetic early timeout")
+        return super().read(size)
+
+
+class _Opener:
+    def __init__(self, url, wire, timeout, calls):
+        self.url, self.wire, self.timeout, self.calls = url, wire, timeout, calls
+
+    def open(self, request, *, timeout):
+        assert request.full_url == self.url and request.get_method() == "GET"
+        assert request.get_header("Accept-encoding") == "identity"
+        self.calls.append(request.full_url)
+        response = DetailResponse(_Socket(self.wire, self.timeout))
+        response.begin()
+        return response
+
+
+@pytest.fixture
+def capture(files):
+    base, common, _ = files
+    cli = f05.load_cli()
+    out = base / "allow"
+    assert cli.main(["prepare", *common, "--pilot-country", "NL", "--limit", "1",
+                     "--out-dir", str(out)]) == 0
+    allow_path = out / "detail-allowlist.json"
+    allowlist = json.loads(allow_path.read_bytes())
+    approved, = allowlist["targets"]
+    owner_allowlist_pin = dv.allowlist_digest(allowlist)
+
+    def run(lines=LINES, *, status="200 OK", protocol="HTTP/1.1", headers=None,
+            payload=None, timeout=False, interrupted=None, measured=True, text=None):
+        html = "".join(f"<p>{escape(line)}</p>" for line in lines)
+        target = {
+            "ats_family": approved["ats"], "company": approved["tenant"], "posting_id": approved["posting_id"],
+            "apply_url": approved["canonical_url"], "opportunity_key": "opp:example:sr:" + approved["posting_id"],
+            "requisition_id": "REQ-1",
+        }
+        body = f05.sr(1, tenant=target["company"], posting=target["posting_id"], ref="REQ-1",
+                      qualifications=html, **({"text": text} if text is not None else {}))
+        if payload is not None:
+            body = payload(body)
+        if headers is None:
+            headers = lambda size: f"Content-Length: {size}\r\n"
+        wire = f"{protocol} {status}\r\n{headers(len(body))}\r\n".encode() + body
+        capture_dir = base / "observed"
+        calls = []
+        opts = dict(now=lambda: OBSERVED, clock=f05.Clock(), sleep=lambda s: None)
+        if not measured:
+            opts["live_transport"] = f05.Net({approved["detail_url"]: f05.ok(body)})
+        with ExitStack() as mutations:
+            mutations.enter_context(patch("urllib.request.build_opener", return_value=
+                                          _Opener(approved["detail_url"], wire, timeout, calls)))
+            if interrupted == "after-start":
+                real_start = cli._Journal.start
+
+                def stop_after_start(journal, event):
+                    real_start(journal, event)
+                    raise KeyboardInterrupt
+
+                mutations.enter_context(patch.object(cli._Journal, "start", stop_after_start))
+            elif interrupted == "after-raw":
+                real_write = cli.write_private_file
+
+                def stop_after_raw(directory, name, data):
+                    result = real_write(directory, name, data)
+                    if directory.name == "raw":
+                        raise KeyboardInterrupt
+                    return result
+
+                mutations.enter_context(patch.object(cli, "write_private_file", stop_after_raw))
+            elif interrupted == "after-finish":
+                mutations.enter_context(patch.object(cli, "verify_details", side_effect=KeyboardInterrupt))
+            argv = f05.live_argv(common, allow_path, owner_allowlist_pin, base / "budget", capture_dir)
+            if interrupted:
+                with pytest.raises(KeyboardInterrupt):
+                    cli.main(argv, **opts)
+            else:
+                assert cli.main(argv, **opts) == 0
+                assert cli.main(argv[:-1] + [str(base / "second")], **opts) == 2
+            assert len(calls) == int(measured and interrupted != "after-start")
+        return capture_dir, allow_path.read_bytes(), target, body
+
+    return run
+
+
+def bind_capture(folder, allow, target, raw, *, archive_journal=None, archive_manifest=None, owner_pin=None):
+    journal = (folder / "attempt-journal.jsonl").read_bytes()
+    url = dv.detail_url(target["company"], target["posting_id"])
+    expected = dv.allowlist_digest(json.loads(allow))
+    pin = owner_pin if owner_pin is not None else capture_receipt_sha256(journal, sequence=1, api_url=url)
+    manifest = (folder / "evidence-manifest.json").read_bytes()
+    return QualificationSource(build_qualification_source_record(
+        allow, archive_journal if archive_journal is not None else journal,
+        archive_manifest if archive_manifest is not None else manifest, raw, target,
+        sequence=1, expected_allowlist_sha256=expected, expected_capture_sha256=pin, reviewed_at=OBSERVED,
+    ), raw)
+
+
+@pytest.mark.parametrize("variant", (
+    "short", "partial", "range", "multipart", "too-large", "timeout", "no-length",
+    "duplicate", "comma", "both-framing", "bad-version", "chunked", "short-chunked",
+    "bad-length", "gzip", "empty-transfer", "empty", "folded-length", "folded-short",
+))
+def test_Y2_Y3_invalid_http_never_produces_capture(capture, variant):
+    options = {
+        "short": dict(headers=lambda n: f"Content-Length: {n + 20}\r\n"),
+        "partial": dict(status="206 Partial Content"),
+        "range": dict(headers=lambda n: f"Content-Length: {n}\r\nContent-Range: bytes 0-{n-1}/{n+20}\r\n"),
+        "multipart": dict(headers=lambda n: f"Content-Length: {n}\r\nContent-Type: multipart/byteranges\r\n"),
+        "too-large": dict(headers=lambda n: "Content-Length: 1000001\r\n"),
+        "timeout": dict(timeout=True),
+        "no-length": dict(headers=lambda n: "Connection: close\r\n"),
+        "duplicate": dict(headers=lambda n: f"Content-Length: {n}\r\nContent-Length: {n}\r\n"),
+        "comma": dict(headers=lambda n: f"Content-Length: {n}, {n}\r\n"),
+        "both-framing": dict(headers=lambda n: f"Transfer-Encoding: chunked\r\nContent-Length: {n}\r\n"),
+        "bad-version": dict(protocol="HTTP/1.9"),
+        "chunked": dict(headers=lambda n: "Transfer-Encoding: chunked\r\n",
+                        payload=lambda raw: f"{len(raw):x}\r\n".encode() + raw + b"\r\n0\r\n\r\n"),
+        "short-chunked": dict(headers=lambda n: "Transfer-Encoding: chunked\r\n",
+                              payload=lambda raw: f"{len(raw):x}\r\n".encode() + raw + b"\r\n0\r\n"),
+        "bad-length": dict(headers=lambda n: f"Content-Length: +{n}\r\n"),
+        "gzip": dict(headers=lambda n: f"Content-Length: {n}\r\nContent-Encoding: gzip\r\n"),
+        "empty-transfer": dict(headers=lambda n: f"Content-Length: {n}\r\nTransfer-Encoding:\r\n"),
+        "empty": dict(headers=lambda n: "Content-Length: 0\r\n", payload=lambda raw: b""),
+        "folded-length": dict(headers=lambda n: f"Content-Length:\r\n {n}\r\n"),
+        "folded-short": dict(headers=lambda n: f"Content-Length:\r\n\t{n + 1}\r\n"),
+    }
+    folder, allow, target, raw = capture(**options[variant])
+    assert not list((folder / "raw").iterdir())
+    entry, = json.loads((folder / "evidence-manifest.json").read_bytes())["entries"]
+    assert entry["outcome"] != "ok" and entry["sha256"] is None and "http_capture" not in entry
+    with pytest.raises(PermissionError):
+        bind_capture(folder, allow, target, raw)
+
+
+@pytest.mark.parametrize("protocol", ("HTTP/1.0", "HTTP/1.1"))
+@pytest.mark.parametrize("at_limit", (False, True))
+def test_Y2_complete_http_produces_bound_capture(capture, protocol, at_limit):
+    folder, allow, target, raw = capture(protocol=protocol, payload=lambda raw: (
+        raw.ljust(1_000_000, b" ") if at_limit else raw))
+    source = bind_capture(folder, allow, target, raw)
+    record = json.loads(source.record)
+    assert record["http_capture"]["http_version"] == protocol
+    assert record["body_bytes"] == record["http_capture"]["declared_bytes"] == len(raw)
+    assert record["detail_sha256"] == digest(raw)
+    assert (folder / "raw" / f"{target['company']}__{target['posting_id']}.json").read_bytes() == raw
+
+
+@pytest.mark.parametrize("variant", ("shorter-repinned", "duplicate-start", "duplicate-end", "wrong-url",
+                                     "wrong-seq", "missing-start", "missing-end", "wrong-allowlist",
+                                     "manifest-conflict", "wrong-time", "wrong-status", "wrong-count",
+                                     "wrong-hash", "unknown-capture-version"))
+def test_Y1_capture_requires_original_independent_receipt(capture, variant):
+    folder, allow, target, raw = capture()
+    original = (folder / "attempt-journal.jsonl").read_bytes()
+    manifest = json.loads((folder / "evidence-manifest.json").read_bytes())
+    owner_pin = capture_receipt_sha256(original, sequence=1,
+                                        api_url=dv.detail_url(target["company"], target["posting_id"]))
+    assert bind_capture(folder, allow, target, raw)
+    events = [json.loads(line) for line in original.splitlines()]
+    entry, = manifest["entries"]
+    if variant == "shorter-repinned":
+        doc = json.loads(raw)
+        key = doc["jobAd"]["sections"]["qualifications"]
+        key["text"] = f"<p>{LINES[0]}</p>"
+        raw = encode(doc)
+        events[2].update(response_sha256=digest(raw), response_bytes=len(raw))
+        events[2]["http_capture"]["declared_bytes"] = len(raw)
+        entry.update(sha256=digest(raw), bytes=len(raw), http_capture=events[2]["http_capture"])
+    elif variant == "duplicate-start":
+        events.insert(1, events[1])
+    elif variant == "duplicate-end":
+        events.append(events[-1])
+    elif variant == "wrong-url":
+        events[2]["detail_url"] += "9"
+    elif variant == "wrong-seq":
+        events[2]["sequence"] = 2
+    elif variant == "missing-start":
+        del events[1]
+    elif variant == "missing-end":
+        events.pop()
+    elif variant == "wrong-allowlist":
+        events[0]["allowlist_sha256"] = "f" * 64
+    elif variant == "manifest-conflict":
+        manifest["entries"].append(entry)
+    elif variant == "wrong-time":
+        events[2]["completed_at"] = NOW.isoformat()
+    elif variant == "wrong-status":
+        events[2]["http_status"] = 206
+    elif variant == "wrong-count":
+        events[2]["response_bytes"] -= 1
+    elif variant == "wrong-hash":
+        events[2]["response_sha256"] = "f" * 64
+    else:
+        events[2]["http_capture"]["schema_version"] = "unknown"
+    changed = b"\n".join(map(encode, events)) + b"\n"
+    with pytest.raises(PermissionError):
+        bind_capture(folder, allow, target, raw, archive_journal=changed,
+                     archive_manifest=encode(manifest), owner_pin=owner_pin)
+
+
+@pytest.mark.parametrize("mode", ("unmeasured", "after-start", "after-raw", "after-finish"))
+def test_Y4_unfinished_or_unmeasured_attempt_is_not_publishable(capture, mode):
+    folder, allow, target, raw = capture(interrupted=None if mode == "unmeasured" else mode,
+                                        measured=mode != "unmeasured")
+    if mode != "unmeasured":
+        assert not (folder / "evidence-manifest.json").exists()
+        assert b"attempt_started" in (folder / "attempt-journal.jsonl").read_bytes()
+        assert bool(list((folder / "raw").iterdir())) == (mode != "after-start")
+    with pytest.raises(PermissionError):
+        bind_capture(folder, allow, target, raw)
+
+
+def captured_world(capture, lines, **options):
+    folder, allow, target, detail = capture(lines, **options)
+    world = make_world()
+    world.template["target"] = target
+    world.snapshot["target"] = deepcopy(target)
+    world.template["submit_key"] = f"submit:{target['opportunity_key']}:{target['requisition_id']}:profile-2026-11-16"
+    world.handoff = json.loads((folder / "f06-handoff.json").read_bytes())
+    world.qualification_source = bind_capture(folder, allow, target, detail)
+    return world
+
+
+def look_at_rig(rig, worlds, monkeypatch, *, handoff_pin=None):
+    class FrozenClock:
+        @staticmethod
+        def now(tz=None):
+            return NOW
+
+    monkeypatch.setattr(review_cli, "datetime", FrozenClock)
+    output = rig.tmp / "review"
+    output.mkdir(mode=0o700)
+
+    def pin(path):
+        return [str(path), digest(path.read_bytes())]
+
+    folders = [rig.root / "packages" / standing_guard.package_name(world.template["execution_id"])
+               for world in worlds]
+    arguments = ["--out", str(output), "--envelope", *pin(rig.approval / "envelope.json"),
+                 "--inventory", *pin(folders[0] / "inventory.json")]
+    for folder in folders:
+        handoff = pin(folder / "handoff.json")
+        if handoff_pin is not None:
+            handoff[1] = handoff_pin
+        arguments += ["--target", *handoff, *pin(folder / "eligibility.json"),
+                      *pin(folder / "country-attestation.json")]
+    status = review_cli.main(arguments)
+    return status, json.loads((output / "evidence-review-report.json").read_bytes()) if status == 0 else None
+
+
+@pytest.mark.parametrize("mode", ("B-01-C-01", "C-03"), ids=("B-01-C-01", "C-03"))
+def test_Y5_complete_capture_works_in_both_normal_entries(capture, rig, monkeypatch, mode):
+    selected = LINES if mode == "B-01-C-01" else DESIGNATED_LINES
+    world = captured_world(capture, selected)
+    set_package(world, selected)
+    if mode == "C-03":
+        assert world.handoff["candidates"][0]["mandatory_qualification_lines"] == []
+        _, inputs, evidence = world.build()
+        draft = inventory_eligibility.draft_eligibility_package(
+            inputs.inventory, evidence.handoff, evidence.country_attestation, inputs.manifest, evidence.snapshot,
+            expected_inventory_sha256=digest(inputs.inventory), envelope_id="env-synthetic-1", generation=3,
+            now=NOW, designated_mandatory_lines=selected, qualification_source=evidence.qualification_source,
+        )
+        world.package = json.loads(draft)
+    manifest = rig.add(world)
+    rig.publish()
+    standing_guard.StandingRun(rig.root, rig.cv_dir, manifest, rig.clock).check("synthetic")
+    status, review = look_at_rig(rig, [world], monkeypatch)
+    assert status == 0
+    assert review["approved"] is False and review["owner_action_required"] is True
+    assert review["targets"][0]["exceptions"] == []
+    assert review["targets"][0]["status"] == "reviewable"
+    assert [row["text"] for row in review["targets"][0]["mandatory_lines"]] == selected
+    rig.enqueue(manifest)
+    (result,), _ = rig.run()
+    assert result.status == "EMPLOYER_CONFIRMED" and rig.browsers[0].clicks == 1
+
+
+@pytest.mark.parametrize("variant", (
+    "listed-41st-mandatory", "width-241", "interior-mandatory",
+    "valid-format-wrong-detail-digest", "C2-co-omission",
+), ids=("P1-01", "P1-02", "P1-03", "P1-04", "P1-05"))
+def test_original_counterexamples_with_fixed_root_and_rehashed_outer_chain(capture, rig, monkeypatch, variant):
+    extra = "Another synthetic certificate is mandatory."
+    mandatory = list(LINES)
+    if variant == "listed-41st-mandatory":
+        mandatory += [f"Optional item {i}." for i in range(38)] + [extra]
+        projected = mandatory[:40]
+    elif variant == "width-241":
+        mandatory[1] += " " + "X" * (240 - len(mandatory[1]))
+        projected = [line[:240] for line in mandatory]
+    elif variant == "interior-mandatory":
+        mandatory.insert(1, extra)
+        projected = list(LINES)
+    elif variant == "C2-co-omission":
+        mandatory = [*DESIGNATED_LINES, extra]
+        projected = DESIGNATED_LINES
+    else:
+        projected = mandatory
+    world = captured_world(capture, mandatory)
+    original = world.qualification_source
+    row = world.handoff["candidates"][0]
+    assert row["detail_sha256"] == digest(original.detail)
+    extracted = dv.mandatory_lines_from_qualifications(projected)
+    row.update(qualification_lines=list(projected), qualification_lines_truncated=False,
+               mandatory_qualification_lines=extracted)
+    if variant == "valid-format-wrong-detail-digest":
+        row["detail_sha256"] = digest(b"Wrong synthetic detail")
+    world.handoff["first_candidate_for_review"] = dict(row)
+    set_package(world, extracted or DESIGNATED_LINES)
+    if variant == "C2-co-omission":
+        world.package["designated_mandatory_lines"] = DESIGNATED_LINES
+    manifest = rig.add(world)
+    rig.publish()
+    assert world.qualification_source is original
+    folder = rig.root / "packages" / standing_guard.package_name(world.template["execution_id"])
+    handoff = (folder / "handoff.json").read_bytes()
+    package = (folder / "eligibility.json").read_bytes()
+    index = (rig.approval / "eligibility-index.json").read_bytes()
+    assert json.loads(package)["handoff_sha256"] == digest(handoff)
+    assert json.loads((folder / "country-attestation.json").read_bytes())["source_ref"] == f"sha256:{digest(handoff)}"
+    assert json.loads(index)["entries"][world.template["execution_id"]] == digest(package)
+    assert json.loads((rig.approval / "current.json").read_bytes())["eligibility_index_sha256"] == digest(index)
+    with pytest.raises(PermissionError, match="STANDING_GUARD_DENIED"):
+        standing_guard.StandingRun(rig.root, rig.cv_dir, manifest, rig.clock)
+    status, review = look_at_rig(rig, [world], monkeypatch)
+    assert status == 0 and review["targets"][0]["exceptions"] == [INCOMPLETE]
+    assert review["targets"][0]["status"] == "not_reviewable" and review["proposed_pool"]["targets"] == []
+    rig.enqueue(manifest)
+    rig.run()
+    assert not rig.browsers and rig.status(world) is None
+
+
+@pytest.mark.parametrize("count,width", ((1, None), (39, None), (40, None), (1, 239), (1, 240)))
+def test_B02_complete_exact_qualification_limits(monkeypatch, count, width):
+    mandatory = LINES[0] if width is None else "Required " + "é" * (width - len("Required "))
+    lines = [mandatory, *[f"Optional line {i}." for i in range(count - 1)]]
+    world = route_world(monkeypatch, lines)
+    set_package(world, [mandatory])
+    world.package["requirements"] = world.package["requirements"][:1]
+    assert admit(world)
+    assert evidence_report(world)["exceptions"] == []
+
+
+@pytest.mark.parametrize("scenario", ("missing", "null", "empty", "whitespace", "wrong-type", "bad-json", "duplicate"))
+def test_B07_missing_or_invalid_original_qualification_section(monkeypatch, scenario):
+    world = route_world(monkeypatch, LINES)
+    data = json.loads(world.qualification_source.detail)
+    sections = data["jobAd"]["sections"]
+    if scenario == "missing":
+        del sections["qualifications"]
+    else:
+        sections["qualifications"]["text"] = {
+            "null": None, "empty": "", "whitespace": "  \t", "wrong-type": [],
+        }.get(scenario, "")
+    detail = encode(data)
+    if scenario == "bad-json":
+        detail = detail[:-1]
+    if scenario == "duplicate":
+        detail = b'{"jobAd":{},' + detail[1:]
+    world.qualification_source = source_for(world.template["target"], detail=detail)
+    world.handoff["candidates"][0]["detail_sha256"] = digest(detail)
+    set_package(world, LINES)
+    assert_denied(world, INCOMPLETE)
+
+
+@pytest.mark.parametrize("damage", ("missing-record", "missing-body", "unreadable", "wrong-version", "pin", "broken",
+                                    "no-http-proof", "contradictory-http"))
+def test_B08_source_failure_is_local_to_one_normal_review_target(rig, monkeypatch, damage):
+    first = make_world()
+    second = make_world(second_target=True, execution_id="exec-20261117-example-2")
+    second.handoff["candidates"][0]["handoff_rank"] = 2
+    manifest = rig.add(first)
+    rig.add(second)
+    rig.publish()
+    record_path = rig.approval / qualification_record_name(first.template["target"])
+    body_path = rig.root / "packages" / standing_guard.package_name(first.template["execution_id"]) / DETAIL_FILENAME
+    if damage == "missing-record":
+        record_path.unlink()
+    elif damage == "missing-body":
+        body_path.unlink()
+    elif damage == "unreadable":
+        body_path.chmod(0o644)
+    elif damage == "broken":
+        private_write(record_path, b"{", 0o644)
+    else:
+        doc = json.loads(first.qualification_source.record)
+        if damage == "wrong-version":
+            doc["schema_version"] = "unknown"
+        elif damage == "pin":
+            doc["detail_sha256"] = "9" * 64
+        elif damage == "no-http-proof":
+            del doc["http_capture"]
+        else:
+            doc["http_capture"]["declared_bytes"] += 1
+        private_write(record_path, encode(doc), 0o644)
+    with pytest.raises(PermissionError):
+        standing_guard.StandingRun(rig.root, rig.cv_dir, manifest, rig.clock)
+    status, report = look_at_rig(rig, [first, second], monkeypatch)
+    assert status == 0 and report["counts"] == {"not_reviewable": 1, "reviewable": 1}
+    assert report["targets"][0]["exceptions"] == [INCOMPLETE]
+    assert report["targets"][1]["exceptions"] == []
+    assert report["proposed_pool"]["targets"] == [second.template["target"]]
+
+
+@pytest.mark.parametrize("field,value", (
+    ("ats_family", "other"), ("company", "OtherTenant"), ("posting_id", "744000000000099"),
+    ("requisition_id", "OTHER-REQ"), ("apply_url", "https://jobs.smartrecruiters.com/ExampleCo/744000000000001"),
+    ("detail_url", "https://api.smartrecruiters.com/other"),
+    ("observed_at", (OBSERVED - timedelta(seconds=1)).isoformat()),
+))
+def test_B10_protected_record_must_match_exact_target_and_observation(field, value):
+    world = World()
+    record = json.loads(world.qualification_source.record)
+    assert record[field] != value
+    record[field] = value
+    world.qualification_source = replace(world.qualification_source, record=encode(record))
+    assert_denied(world, INCOMPLETE)
+
+
+@pytest.mark.parametrize("field", ("id", "identifier", "refNumber", "postingUrl"))
+def test_B10_bound_digest_does_not_override_raw_identity(field):
+    world = World()
+    target = world.template["target"]
+    detail = json.loads(world.qualification_source.detail)
+    if field == "identifier":
+        detail["company"][field] = "OtherTenant"
+    else:
+        detail[field] = "https://jobs.smartrecruiters.com/Other/744000000000005" if field == "postingUrl" else "OTHER"
+    source = source_for(target, detail=encode(detail))
+    world.qualification_source = source
+    world.handoff["candidates"][0]["detail_sha256"] = digest(source.detail)
+    assert_denied(world, INCOMPLETE)
+
+
+@pytest.mark.parametrize("variant", ("duplicate", "multiple", "run-id", "sequence-bool"))
+def test_B11_protected_record_must_identify_one_capture(variant):
+    world = World()
+    raw = world.qualification_source.record
+    record = json.loads(raw)
+    if variant == "duplicate":
+        raw = b'{"sequence":2,' + raw[1:]
+    elif variant == "multiple":
+        raw = encode([record, dict(record, sequence=2)])
+    elif variant == "run-id":
+        raw = encode(dict(record, capture_run_id=""))
+    else:
+        raw = encode(dict(record, sequence=True))
+    world.qualification_source = replace(world.qualification_source, record=raw)
+    assert_denied(world, INCOMPLETE)
+
+
+@pytest.mark.parametrize("field", ("qualification_lines", "mandatory_qualification_lines"))
+@pytest.mark.parametrize("edit", ("extra", "omit", "shorten", "replace", "reverse", "empty"))
+def test_B12_B13_exact_full_source_and_mandatory_order(monkeypatch, field, edit):
+    world = route_world(monkeypatch, LINES)
+    row = world.handoff["candidates"][0]
+    lines = list(LINES)
+    if edit == "extra":
+        lines.append("Synthetic license is mandatory.")
+    elif edit == "omit":
+        lines.pop(0)
+    elif edit == "shorten":
+        lines[-1] = lines[-1][1:]
+    elif edit == "replace":
+        lines[-1] = "Different certificate required"
+    elif edit == "reverse":
+        lines.reverse()
+    else:
+        lines = []
+    row[field] = lines
+    if field == "qualification_lines":
+        row["mandatory_qualification_lines"] = dv.mandatory_lines_from_qualifications(lines)
+    set_package(world, LINES)
+    assert_denied(world, INCOMPLETE)
+
+
+@pytest.mark.parametrize("variant", ("exact", "older", "future", "repackaged"))
+def test_B14_source_clock_and_diagnostics(variant):
+    world = World()
+    time = {
+        "exact": NOW - timedelta(hours=48), "older": NOW - timedelta(hours=48, microseconds=1),
+        "future": NOW + timedelta(seconds=1), "repackaged": NOW - timedelta(days=3),
+    }[variant]
+    world.qualification_source = source_for(world.template["target"], observed=time, reviewed=time)
+    row = world.handoff["candidates"][0]
+    row["observed_at"] = (OBSERVED if variant == "repackaged" else time).isoformat()
+    if variant == "exact":
+        assert admit(world)
+        assert evidence_report(world)["exceptions"] == []
+    else:
+        assert_denied(world, {"older": "evidence_stale", "future": "evidence_future",
+                              "repackaged": INCOMPLETE}[variant])
+
+
+@pytest.mark.parametrize("variant", ("before-observation", "before-review"))
+def test_B15_source_chronology_applies_to_standing_not_review(variant):
+    world = World()
+    if variant == "before-observation":
+        world.envelope["issued_at"] = (OBSERVED - timedelta(seconds=1)).isoformat()
+        world.envelope["expires_at"] = (OBSERVED + timedelta(hours=23)).isoformat()
+    else:
+        world.qualification_source = source_for(world.template["target"], reviewed=NOW - timedelta(minutes=4))
+    reject(world)
+    assert evidence_report(world)["exceptions"] == []
+
+
+@pytest.mark.parametrize("origin", (dv.REPLAY_ORIGIN, dv.DERIVED_ORIGIN))
+@pytest.mark.parametrize("where", ("source", "handoff"))
+def test_B16_neither_replay_nor_reassessment_supplies_a_live_source(origin, where):
+    world = World()
+    if where == "source":
+        record = json.loads(world.qualification_source.record)
+        world.qualification_source = replace(world.qualification_source, record=encode(dict(record, evidence_origin=origin)))
+    else:
+        world.handoff.update(evidence_origin=origin)
+        world.handoff["candidates"][0].update(evidence_origin=origin)
+    assert_denied(world, INCOMPLETE if where == "source" else "origin_not_live")
+
+
+@pytest.mark.parametrize("mode", ("changed-handoff", "original-cli-pin", "wrong-index", "bound-invalid-json"))
+def test_B17_C02_review_cli_pin_diagnostics_and_parse_boundary(rig, monkeypatch, mode):
+    world = make_world()
+    if mode == "bound-invalid-json":
+        raw = world.raw
+
+        def malformed():
+            template, registry, snapshot, inventory, _, _ = raw()
+            broken = b'{"candidates": [error]}'
+            package = package_document(world.template, inventory, broken, snapshot)
+            return template, registry, snapshot, inventory, broken, encode(package)
+
+        monkeypatch.setattr(world, "raw", malformed)
+    manifest = rig.add(world)
+    rig.publish()
+    original_pin = None
+    if mode in ("changed-handoff", "original-cli-pin"):
+        folder = rig.root / "packages" / standing_guard.package_name(world.template["execution_id"])
+        if mode == "original-cli-pin":
+            original_pin = digest((folder / "handoff.json").read_bytes())
+        private_write(folder / "handoff.json", b"not JSON")
+    elif mode == "wrong-index":
+        index_path = rig.approval / "eligibility-index.json"
+        index = json.loads(index_path.read_bytes())
+        index["entries"][world.template["execution_id"]] = "0" * 64
+        private_write(index_path, encode(index), 0o644)
+        pointer_path = rig.approval / "current.json"
+        pointer = json.loads(pointer_path.read_bytes())
+        pointer["eligibility_index_sha256"] = digest(index_path.read_bytes())
+        private_write(pointer_path, encode(pointer), 0o644)
+    with pytest.raises(PermissionError):
+        standing_guard.StandingRun(rig.root, rig.cv_dir, manifest, rig.clock)
+    status, report = look_at_rig(rig, [world], monkeypatch, handoff_pin=original_pin)
+    if mode == "bound-invalid-json":
+        assert status == 2 and report is None
+    else:
+        assert status == 0
+        expected = [] if mode == "wrong-index" else ["handoff_not_bound"]
+        assert report["targets"][0]["exceptions"] == expected
+
+
+@pytest.mark.parametrize("edit", (
+    lambda row: row.pop("mandatory_qualification_lines"),
+    lambda row: row.update(mandatory_qualification_lines="invalid"),
+    lambda row: row.update(mandatory_qualification_lines=[" bad "]),
+    lambda row: row.update(mandatory_qualification_lines=["X"] * 41),
+), ids=("missing", "not-list", "bad-line", "bounds"))
+def test_C04_malformed_extraction_is_diagnosed_even_with_valid_selection(monkeypatch, edit):
+    world = route_world(monkeypatch, DESIGNATED_LINES)
+    row = world.handoff["candidates"][0]
+    edit(row)
+    set_package(world, DESIGNATED_LINES)
+    world.package["designated_mandatory_lines"] = DESIGNATED_LINES
+    reject(world)
+    exceptions = evidence_report(world)["exceptions"]
+    assert "designated_mandatory_lines_invalid" in exceptions
+    if type(row.get("mandatory_qualification_lines")) is list:
+        assert "mandatory_lines_malformed" in exceptions
+
+
+@pytest.mark.parametrize("mode", ("unknown", "unmet", "wrong-result", "wrong-key", "order", "count"))
+def test_C06_independent_inventory_and_package_results(mode):
+    world = World()
+    set_package(world, LINES)
+    claims = world.package["requirements"]
+    if mode in ("unknown", "unmet"):
+        if mode == "unknown":
+            world.inventory["entries"][0]["requirement_texts"] = ["Other qualification"]
+            claims[0].update(result="unknown", inventory_key=None)
+        else:
+            world.inventory["entries"][0]["held"] = False
+            world.inventory["evidence_texts"] = []
+            claims[0]["result"] = "unmet"
+        world.package["inventory_sha256"] = digest(encode(world.inventory))
+        expected = f"mandatory_line_{mode}"
+    else:
+        if mode == "wrong-result":
+            claims[0]["result"] = "unknown"
+        elif mode == "wrong-key":
+            claims[0]["inventory_key"] = "other.key"
+        elif mode == "order":
+            claims.reverse()
+        else:
+            claims.pop()
+        expected = "mandatory_line_contradictory"
+    assert_denied(world, expected)
+
+
+def test_Q1_reviewable_source_is_not_standing_authority(rig, monkeypatch):
+    world = make_world()
+    manifest = rig.add(world)
+    rig.publish()
+    (rig.approval / "current.json").unlink()
+    status, review = look_at_rig(rig, [world], monkeypatch)
+    assert status == 0 and review["targets"][0]["status"] == "reviewable"
+    rig.enqueue(manifest)
+    reports, _ = rig.run()
+    assert all(report.status == "BLOCKED" for report in reports)
+    assert not rig.browsers and rig.status(world) is None
+
+
+@pytest.mark.parametrize("request_kind", ("application", "upload"))
+@pytest.mark.parametrize("change", ("delete-body", "replace-body", "delete-record", "replace-record", "rotate-valid"))
+def test_Q3_source_loss_or_rotation_aborts_next_transport(rig, request_kind, change):
+    from ejs.services import engine_queue
+    from tests.test_standing_guard import ABORTED, _Route, production_route, ready
+
+    world, manifest = ready(rig)
+    context, browser = production_route()
+    standing = standing_guard.StandingRun(rig.root, rig.cv_dir, manifest, rig.clock)
+    browser.bind_guard(engine_queue.item_guard(rig.root, engine_queue.runtime_guard(rig.root), standing))
+    browser.boundary.set_publication("12345678-1234-4abc-8def-123456789abc")
+    if request_kind == "application":
+        browser.boundary.begin_submit()
+        url = browser.boundary.application_url()
+    else:
+        browser.boundary.begin_upload()
+        url = (f"https://jobs.smartrecruiters.com/oneclick-ui/api/company/{'a' * 24}/attachment/resume"
+               "?filename=Synthetic_CV.pdf")
+    body = rig.root / "packages" / standing_guard.package_name(world.template["execution_id"]) / DETAIL_FILENAME
+    record = rig.approval / qualification_record_name(world.template["target"])
+    if change == "delete-body":
+        body.unlink()
+    elif change == "replace-body":
+        private_write(body, world.qualification_source.detail + b" ")
+    elif change == "delete-record":
+        record.unlink()
+    elif change == "replace-record":
+        private_write(record, b"{", 0o644)
+    else:
+        changed = dict(json.loads(record.read_bytes()), capture_run_id="3" * 32)
+        private_write(record, encode(changed), 0o644)
+        standing_guard.StandingRun(rig.root, rig.cv_dir, manifest, rig.clock)  # new independent admission
+    route = _Route("POST", url, False, "fetch")
+    context.handler(route)
+    assert route.events == ABORTED
+
+
+@pytest.mark.parametrize("field,value", (
+    ("qualification_lines", None), ("qualification_lines_truncated", "false"),
+))
+def test_B06_missing_type_is_not_complete(field, value):
+    world = World()
+    world.handoff["candidates"][0][field] = value
+    assert_denied(world, INCOMPLETE)
+
+
+@pytest.mark.parametrize("selection", ("not a list", [" invalid "]))
+def test_C04_invalid_selection_shape_preserves_required_diagnostic(monkeypatch, selection):
+    world = route_world(monkeypatch, DESIGNATED_LINES)
+    set_package(world, DESIGNATED_LINES)
+    world.package["designated_mandatory_lines"] = selection
+    code = "mandatory_lines_missing" if isinstance(selection, str) else "mandatory_lines_malformed"
+    assert_denied(world, code)
+
+
+def test_C05_verified_repeated_mandatory_line_is_still_denied(monkeypatch):
+    world = route_world(monkeypatch, [LINES[0], LINES[0]])
+    set_package(world, LINES)
+    assert_denied(world, "mandatory_line_duplicate")
+
+
+def test_C07_real_incomplete_F05_row_is_not_upgraded_by_good_source(capture):
+    world = captured_world(capture, LINES, text="<p>Working language is English.</p>")
+    row, = world.handoff["candidates"]
+    assert row["status"] == "incomplete_evidence"
+    assert row["status_reasons"] == ["f04_verified_incomplete"]
+    assert_denied(world, "vacancy_identity_mismatch")
+
+
+def test_Y4_torn_journal_and_torn_raw_are_refused(capture):
+    folder, allow, target, detail = capture()
+    journal = (folder / "attempt-journal.jsonl").read_bytes()
+    assert bind_capture(folder, allow, target, detail)
+    with pytest.raises(PermissionError):
+        bind_capture(folder, allow, target, detail[:-1])
+    with pytest.raises(PermissionError):
+        bind_capture(folder, allow, target, detail, archive_journal=journal[:-3])
+
+
+@pytest.mark.parametrize("protocol", ("HTTP/1.1", "HTTP/1.9"))
+def test_Y2_Y3_actual_urllib_handler_preserves_wire_protocol(monkeypatch, protocol):
+    wire = _Socket(f"{protocol} 200 OK\r\nContent-Length: 00000002\r\n\r\n{{}}".encode())
+    connection_socket = SimpleNamespace(makefile=wire.makefile, sendall=lambda data: None, close=lambda: None)
+    monkeypatch.setattr(_DetailConnection, "connect",
+                        lambda connection: setattr(connection, "sock", connection_socket))
+    transport = F05CaptureTransport()
+    url = dv.detail_url("ExampleCo", "744000000000001")
+    if protocol == "HTTP/1.1":
+        assert transport(url, {}, 1) == (200, b"{}")
+        assert transport.take_frame(url).http_version == protocol
+    else:
+        with pytest.raises(CaptureFramingError):
+            transport(url, {}, 1)
+        assert transport.take_frame(url) is None
+
+
+@pytest.mark.parametrize(("headers", "accepted"), (
+    (b"Content-Length: 3\r\n", True),
+    (b"Content-Length:\t3\r\n", True),
+    (b"Content-Length:\r\n 3\r\n", False),
+    (b"Content-Length:\r\n\t3\r\n", False),
+    (b"Content-Length: 0\r\n 3\r\n", False),
+    (b"Content-Length: 3\r\nX-Synthetic: value\r\n more\r\n", False),
+), ids=("plain", "inline-tab", "folded-space", "folded-tab", "folded-value", "folded-other-header"))
+def test_Y3_actual_urllib_rejects_folded_wire_headers(monkeypatch, headers, accepted):
+    body = b" {}"
+    wire = _Socket(b"HTTP/1.1 200 OK\r\n" + headers + b"\r\n" + body)
+    connection_socket = SimpleNamespace(makefile=wire.makefile, sendall=lambda data: None, close=lambda: None)
+    monkeypatch.setattr(_DetailConnection, "connect",
+                        lambda connection: setattr(connection, "sock", connection_socket))
+    transport = F05CaptureTransport()
+    url = dv.detail_url("ExampleCo", "744000000000001")
+    if accepted:
+        # Header checking stops before the body, where leading whitespace is valid.
+        assert transport(url, {}, 1) == (200, body)
+        assert transport.take_frame(url).declared_bytes == len(body)
+    else:
+        with pytest.raises(CaptureFramingError):
+            transport(url, {}, 1)
+        assert transport.take_frame(url) is None

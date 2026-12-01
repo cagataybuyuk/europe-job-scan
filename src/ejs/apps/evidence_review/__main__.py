@@ -8,8 +8,9 @@ the envelope draft, ``inventory.json`` and, per target (at most 5), ``handoff.js
 ``eligibility.json`` and ``country-attestation.json``. Writes
 ``evidence-review-report.json`` (0600, never overwriting) into ``DIR``: an existing
 directory owned by the caller, mode 0700, outside the repository and the approval root.
-Prints status, the file sha256 and per-status counts only. Origin labels and hashes
-prove byte integrity only; the owner reviews the evidence by hand
+Also reads the fixed owner-published F05 record and the private qualification-detail.json
+next to eligibility.json. Prints status, report sha256 and per-status counts only. The owner
+reviews the original observation independently
 (docs/STANDING_ENVELOPE_RUNBOOK.md, section 3).
 """
 from __future__ import annotations
@@ -56,21 +57,19 @@ def main(argv: list[str] | None = None) -> int:
     except _Rejected:
         return _reject()
 
-    from ejs.services.evidence_review import ReviewInputs, ReviewTarget, write_evidence_review
+    from ejs.services.evidence_review import ReviewInputs, read_review_target, write_evidence_review
     from ejs.services.inventory_builder import read_pinned
     try:
         def read(path, sha256):
             return read_pinned(Path(path), sha256)
 
-        targets = tuple(
-            ReviewTarget(handoff=read(*values[0:2]), package=read(*values[2:4]),
-                         attestation=read(*values[4:6]) if len(values) == 6 else None)
-            for values in args.target)
-        inputs = ReviewInputs(envelope=read(*args.envelope), inventory=read(*args.inventory),
-                              targets=targets)
+        envelope = read(*args.envelope)
+        inventory = read(*args.inventory)
+        targets = tuple(read_review_target(values, envelope) for values in args.target)
+        inputs = ReviewInputs(envelope=envelope, inventory=inventory, targets=targets)
         digests, counts = write_evidence_review(Path(args.out), inputs,
                                                 now=datetime.now(timezone.utc))
-    except (OSError, PermissionError):
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
         return _reject()
     print(json.dumps({"status": "REPORTED", "approved": False, "sha256": digests,
                       "counts": counts}, sort_keys=True))

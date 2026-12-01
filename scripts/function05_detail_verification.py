@@ -35,6 +35,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Callable
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 from ejs.services.criteria_loader import CriteriaError, parse_criteria_text
 from ejs.services import language_policy as lp
@@ -43,7 +44,8 @@ from ejs.services.detail_verification import (DETAIL_HOST, DetailVerificationErr
                                                observations_from_saved, request_details, reserve_budget,
                                                verify_allowlist, verify_details)
 from ejs.services.expansion_shadow import SCHEMA as EXPANSION_SCHEMA, project_for_application_bridge
-from ejs.services.http_carrier import HttpCarrier, ReplayCarrier, urllib_transport
+from ejs.services.f05_capture_transport import F05CaptureTransport
+from ejs.services.http_carrier import HttpCarrier, ReplayCarrier
 from ejs.services.owner_only_files import OutputDirError, prepare_output_dir, write_private_file
 
 ALLOWLIST_NAME = "detail-allowlist.json"
@@ -133,14 +135,17 @@ class _Journal:
         os.close(self._fd)
 
 
-def _evidence_manifest(observations: list[dict], origin: str) -> bytes:
+def _evidence_manifest(observations: list[dict], origin: str, run_id: str | None) -> bytes:
     entries = [{"tenant": o["target"]["tenant"], "posting_id": o["target"]["posting_id"],
                 "detail_url": o["target"]["detail_url"], "outcome": o["outcome"], "attempted": o["attempted"],
                 "http_status": o["http_status"], "requested_at": o["requested_at"], "observed_at": o["observed_at"],
                 "duration_ms": o["duration_ms"], "bytes": o["response_bytes"], "sha256": o["response_sha256"],
                 "stored_as": (f"raw/{o['target']['tenant']}__{o['target']['posting_id']}.json"
-                              if o["raw"] is not None else None)} for o in observations]
-    return _dump({"schema": "EJS-DETAIL-EVIDENCE-1", "evidence_origin": origin, "entries": entries})
+                              if o["raw"] is not None else None),
+                **(dict(sequence=o["target"]["sequence"], http_capture=o["http_capture"])
+                   if "http_capture" in o else {})} for o in observations]
+    return _dump({"schema": "EJS-DETAIL-EVIDENCE-1", "evidence_origin": origin, "entries": entries,
+                  **({"capture_run_id": run_id} if run_id is not None else {})})
 
 
 def _update_history(history_dir: Path, verification: dict) -> dict:
@@ -249,7 +254,7 @@ def _verify(args, *, live_transport, clock, sleep, now) -> int:
         raise DetailVerificationError("NO_TARGETS")
     if args.history_dir is not None and not args.live:
         raise DetailVerificationError("HISTORY_ONLY_FOR_LIVE_OR_DERIVED_EVIDENCE")     # synthetic never enters history
-    budget_dir = None
+    budget_dir = capture = None
     if args.live:
         if not doc["selection"].get("pilot_countries"):
             raise DetailVerificationError("LIVE_REQUIRES_EXPLICIT_PILOT_COUNTRIES")
@@ -257,6 +262,7 @@ def _verify(args, *, live_transport, clock, sleep, now) -> int:
             raise DetailVerificationError("LIVE_REQUIRES_OWNER_QUOTED_ALLOWLIST_DIGEST")
         if args.budget_dir is None:
             raise DetailVerificationError("LIVE_REQUIRES_BUDGET_DIR")
+        capture = live_transport if isinstance(live_transport, F05CaptureTransport) else None
         carrier = HttpCarrier(enabled=True, transport=live_transport, clock=clock, sleep=sleep, max_requests=targets,
                               max_pages=targets, min_interval_s=1.0, allowed_hosts=frozenset({DETAIL_HOST}))
         mode = "live_allowlisted_get"
@@ -275,11 +281,14 @@ def _verify(args, *, live_transport, clock, sleep, now) -> int:
         reserve_budget(budget_dir, doc, now=now, out_dir=out_dir)       # durable, before any request, never released
     origin = "live_employer_response" if args.live else "offline_replay_synthetic"
     started = now().astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    run_id = uuid4().hex if capture is not None else None
     journal = _Journal(out_dir, {"event": "run_started", "mode": mode, "evidence_origin": origin,
                                  "allowlist_sha256": digest, "requests_approved": targets, "started_at": started,
-                                 "budget_reserved": budget_dir is not None})
+                                 "budget_reserved": budget_dir is not None,
+                                 **({"capture_run_id": run_id} if run_id is not None else {})})
     try:
-        observations = request_details(doc, carrier, now=now, on_start=journal.start, on_finish=journal.finish)
+        observations = request_details(doc, carrier, now=now, on_start=journal.start, on_finish=journal.finish,
+                                       take_frame=capture.take_frame if capture is not None else None)
         verification = verify_details(projection, observations, criteria, criteria_sha256=criteria_sha,
                                       expected_criteria_sha256=args.expected_criteria_sha256,
                                       expected_rule_version=args.expected_rule_version)
@@ -290,7 +299,7 @@ def _verify(args, *, live_transport, clock, sleep, now) -> int:
         journal.event({"event": "run_finished", "requests_attempted": carrier.total})
     finally:
         journal.close()                       # on interruption the journal keeps started-without-finished records
-    write_private_file(out_dir, EVIDENCE_NAME, _evidence_manifest(observations, origin))
+    write_private_file(out_dir, EVIDENCE_NAME, _evidence_manifest(observations, origin, run_id))
     write_private_file(out_dir, REPORT_NAME, _dump(report))
     write_private_file(out_dir, HANDOFF_NAME, _dump(handoff))
     first = handoff["first_candidate_for_review"]
@@ -305,7 +314,7 @@ def _verify(args, *, live_transport, clock, sleep, now) -> int:
     return 0
 
 
-def main(argv: list[str] | None = None, *, live_transport: Callable = urllib_transport,
+def main(argv: list[str] | None = None, *, live_transport: Callable | None = None,
          clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
          now: Callable[[], datetime] = lambda: datetime.now(timezone.utc)) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -343,7 +352,8 @@ def main(argv: list[str] | None = None, *, live_transport: Callable = urllib_tra
             return _prepare(args)
         if args.command == "reassess":
             return _reassess(args, now=now)
-        return _verify(args, live_transport=live_transport, clock=clock, sleep=sleep, now=now)
+        return _verify(args, live_transport=F05CaptureTransport() if live_transport is None else live_transport,
+                       clock=clock, sleep=sleep, now=now)
     except (CriteriaError, DetailVerificationError, OutputDirError, ValueError, OSError) as exc:
         print(f"function05: refused: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2

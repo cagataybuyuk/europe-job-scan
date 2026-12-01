@@ -94,7 +94,7 @@ def _prepare_packages(review: PilotReview, now: datetime) -> tuple[PreparedPacka
                                     vacancy.observed_at, now)
         attested_at = _utc(json.loads(attestation.raw.decode("utf-8"))["attested_at"])
         snapshot_issued_at = _utc(json.loads(source.snapshot.raw.decode("utf-8"))["issued_at"])
-        _require(max(vacancy.observed_at, attested_at, snapshot_issued_at,
+        _require(max(vacancy.observed_at, vacancy.source_reviewed_at, attested_at, snapshot_issued_at,
                      manifest.observed_at, manifest.prepared_at) <= review.issued_at)
         inventory, _ = _inventory(review.inventory.raw, manifest.candidate_profile_version, now)
         if any(recompute(line, inventory)[0] != "met" for line in vacancy.mandatory_lines):
@@ -103,11 +103,13 @@ def _prepare_packages(review: PilotReview, now: datetime) -> tuple[PreparedPacka
             review.inventory.raw, source.handoff.raw, attestation.raw, prepared.raw,
             source.snapshot.raw, expected_inventory_sha256=review.inventory.sha256,
             envelope_id=review.envelope_id, generation=review.generation, now=now,
+            qualification_source=source.qualification_source,
         )
         inputs = BatchInputs(prepared.raw, review.policy.raw, review.profile.raw, source.template.raw,
                              source.cv, source.registry.raw, review.inventory.raw, eligibility,
                              country, MATCHING_RULE)
-        evidence = AdmissionEvidence(source.snapshot.raw, source.handoff.raw, attestation.raw)
+        evidence = AdmissionEvidence(source.snapshot.raw, source.handoff.raw, attestation.raw,
+                                     source.qualification_source)
         packages.append(PreparedPackage(manifest.execution_id,
                                         RankedEligibleTarget(vacancy.handoff_rank, country, target),
                                         inputs, evidence, manifest.rollout_stage))

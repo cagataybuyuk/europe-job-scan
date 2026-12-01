@@ -186,11 +186,17 @@ def runtime_guard(root: Path) -> Callable[[str], None]:
     return check
 
 
-def item_guard(runtime_check: Callable[[str], None], standing: StandingRun) -> Callable[[str], None]:
+def item_guard(root: Path, runtime_check: Callable[[str], None], standing: StandingRun) -> Callable[[str], None]:
     """One item's guard: the runtime and, through ``bind_guard``, every forwarded request."""
+    control = root / "control"
+
     def guard(point: str) -> None:
         runtime_check(point)  # STOP and runtime.json, re-read
         standing.check(point)  # trusted envelope sources and package, re-read and re-admitted
+        # Recheck runtime authority after standing I/O. Sample STOP last so it
+        # also covers a stop created during the final runtime.json read.
+        _require(switch_enabled(read_switch(root)) and not _stop_engaged(control),
+                 "ENGINE_RUNTIME_AUTH_DENIED")
     return guard
 
 
@@ -382,7 +388,7 @@ class EngineQueue:
             self._emit(raw, result)
             self._archive(path)
             return ItemReport(path.name, result.status, result.code)
-        guard = item_guard(self._guard, standing)
+        guard = item_guard(self.root, self._guard, standing)
         browser = None
         try:
             browser = self.browser_factory(document)

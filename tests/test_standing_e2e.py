@@ -102,14 +102,14 @@ def test_same_synthetic_bytes_are_rejected_under_the_production_trusted_source(
     _, manifest_a = ready(accepted)
     (report,), _ = accepted.run()
     assert report.status == "EMPLOYER_CONFIRMED"  # positive control in the test root
-    records_a = {p.name: p.read_bytes() for p in accepted.approval.iterdir()}
+    records_a = {p.relative_to(accepted.approval): p.read_bytes() for p in accepted.approval.rglob("*.json")}
     monkeypatch.undo()
 
     (tmp_path / "production").mkdir()
     rig = Rig(tmp_path / "production", monkeypatch)
     world, manifest = ready(rig)
     assert manifest == manifest_a
-    assert {p.name: p.read_bytes() for p in rig.approval.iterdir()} == records_a
+    assert {p.relative_to(rig.approval): p.read_bytes() for p in rig.approval.rglob("*.json")} == records_a
     if requirement == "caller-owned":
         rig.view.inodes.clear()  # the same files under the agent's own uid, as written
     else:
@@ -227,12 +227,14 @@ def test_uncertain_start_counts_against_the_cap_across_a_new_generation(tmp_path
 
 # --- unknown, unmet or contradictory mandatory facts fail closed ---------------------------------
 
-EXTRA = "Synthetic requirement C: unlisted synthetic skill"
+EXTRA = "Synthetic requirement C: unlisted synthetic skill required"
 UNMET = "Synthetic requirement Z: synthetic licence mandatory"
 
 
 def _add_line(world, line):
-    world.handoff["candidates"][0]["mandatory_qualification_lines"].append(line)
+    row = world.handoff["candidates"][0]
+    row["qualification_lines"].append(line)
+    row["mandatory_qualification_lines"].append(line)
 
 
 def _row(text, result, key):

@@ -7,6 +7,7 @@ pure offline verdict and authorizes nothing.
 from copy import deepcopy
 from dataclasses import replace
 from datetime import timedelta
+from html import escape
 import hashlib
 import json
 import os
@@ -14,6 +15,9 @@ import os
 import pytest
 
 from ejs.services import inventory_eligibility, standing_admission
+from ejs.services.detail_verification import CANDIDATE_FOR_REVIEW_REASONS, detail_url
+from ejs.services.f05_capture_transport import CaptureFrame
+from ejs.services.f05_qualification_source import QualificationSource, SOURCE_SCHEMA
 from ejs.services.inventory_eligibility import (
     MATCHING_RULE, EligibilityResult, canonical_text, evaluate_inventory_eligibility, recompute,
 )
@@ -34,7 +38,7 @@ POLICY = b'{"synthetic":"policy"}'
 PROFILE = b'{"synthetic":"profile"}'
 COUNTRY = "NL"  # a synthetic fixture value; the owner country is not configured
 EVIDENCE_REF = "evidence:cv:base-erp:experience"
-LINES = ["Synthetic requirement A: fluent synthetic language",
+LINES = ["Synthetic requirement A: fluent synthetic language required",
          "Synthetic requirement B: synthetic certificate required"]
 
 
@@ -63,15 +67,35 @@ def inventory_document():
     )
 
 
+def source_for(target, lines=LINES, *, detail=None, observed=OBSERVED, reviewed=OBSERVED):
+    """Create a synthetic protected-record fixture with its separately retained detail."""
+    if detail is None:
+        html = "".join(f"<p>{escape(line)}</p>" for line in lines)
+        detail = encode(dict(id=target["posting_id"], company={"identifier": target["company"]},
+                             refNumber=target["requisition_id"], active=True,
+                             jobAd={"sections": {"qualifications": {"text": html}}}))
+    record = {key: val for key, val in target.items() if key != "opportunity_key"}
+    record.update(schema_version=SOURCE_SCHEMA, evidence_origin="live_employer_response",
+                  detail_url=detail_url(target["company"], target["posting_id"]),
+                  capture_run_id="1" * 32, allowlist_sha256="2" * 64, sequence=1,
+                  requested_at=observed.isoformat(), observed_at=observed.isoformat(),
+                  source_reviewed_at=reviewed.isoformat(), http_status=200,
+                  http_capture=CaptureFrame("HTTP/1.1", len(detail)).record(),
+                  body_bytes=len(detail), detail_sha256=digest(detail))
+    return QualificationSource(encode(record), detail)
+
+
 def handoff_document(template):
     target = template["target"]
     candidate = dict(
-        handoff_rank=1, status="candidate_for_review", status_reasons=[], ats="smartrecruiters",
+        handoff_rank=1, status="candidate_for_review",
+        status_reasons=list(CANDIDATE_FOR_REVIEW_REASONS), ats="smartrecruiters",
         region="global", tenant="ExampleCo", posting_id=target["posting_id"],
         canonical_url=target["apply_url"], requisition_id=target["requisition_id"],
         company=target["company"], role="Synthetic Analyst", location="Synthetic City",
-        detail_sha256="d" * 64, observed_at=OBSERVED.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        detail_sha256=digest(source_for(target).detail), observed_at=OBSERVED.strftime("%Y-%m-%dT%H:%M:%SZ"),
         evidence_origin="live_employer_response", mandatory_qualification_lines=list(LINES),
+        qualification_lines=list(LINES), qualification_lines_truncated=False,
         candidate_qualification_match="not_performed_requires_verified_candidate_facts",
     )
     return dict(schema="EJS-F06-HANDOFF-1", mode="function06_handoff_non_executable",
@@ -113,6 +137,7 @@ class World:
         self.template, self.registry, self.snapshot = compiler_documents()
         self.inventory = inventory_document()
         self.handoff = handoff_document(self.template)
+        self.qualification_source = source_for(self.template["target"])
         self.package = None  # derived unless a test overrides it
         self.attestation = None  # derived unless a test overrides it (dict or bytes)
         self.envelope = {}
@@ -172,7 +197,7 @@ class World:
                       inventory=inventory, eligibility=package)
         values.update(self.inputs)
         return sources, BatchInputs(**values), AdmissionEvidence(
-            snapshot, handoff, self.attestation_raw(handoff))
+            snapshot, handoff, self.attestation_raw(handoff), self.qualification_source)
 
 
 def admit(world, now=NOW):
@@ -197,7 +222,7 @@ def test_accepts_exact_synthetic_batch_and_returns_offline_decision_only():
     assert decision == AdmissionDecision(
         BatchBinding("env-synthetic-1", 3, digest(sources.envelope),
                      digest(sources.eligibility_index)),
-        world.template["execution_id"], digest(inputs.manifest))
+        world.template["execution_id"], digest(inputs.manifest), digest(evidence.qualification_source.record))
     assert "synthetic" not in repr(decision) and "synthetic" not in repr(evidence)
 
 
@@ -217,7 +242,8 @@ def test_matches_employer_display_name_to_exact_ats_tenant_vacancy():
     world.handoff["candidates"][0]["company"] = name
     handoff = encode(world.handoff)
     bound = inventory_eligibility.bind_f05_vacancy(
-        handoff, world.template["target"], expected_handoff_sha256=digest(handoff), now=NOW)
+        handoff, world.template["target"], expected_handoff_sha256=digest(handoff), now=NOW,
+        qualification_source=world.qualification_source)
     assert bound.employer_display_name == name
     assert bound.mandatory_lines == tuple(LINES)
     args = _draft_inputs(world)
@@ -256,7 +282,8 @@ def _draft_inputs(world):
     return dict(inventory_raw=inventory, handoff_raw=handoff,
                 attestation_raw=evidence.country_attestation, manifest_raw=inputs.manifest,
                 snapshot_raw=snapshot, expected_inventory_sha256=digest(inventory),
-                envelope_id="env-synthetic-1", generation=3, now=NOW)
+                envelope_id="env-synthetic-1", generation=3, now=NOW,
+                qualification_source=world.qualification_source)
 
 
 def test_eligibility_draft_is_deterministic_and_round_trips_through_standing_admission():
@@ -454,8 +481,10 @@ def test_rejects_claims_that_differ_from_recomputation(result, key):
 
 def test_rejects_forged_met_for_a_requirement_absent_from_inventory():
     world = World()
-    line = "Synthetic requirement C: unlisted synthetic skill"
-    world.handoff["candidates"][0]["mandatory_qualification_lines"].append(line)
+    line = "Synthetic requirement C: unlisted synthetic skill required"
+    row = world.handoff["candidates"][0]
+    row["qualification_lines"].append(line)
+    row["mandatory_qualification_lines"].append(line)
     edit_package(world, lambda p: p["requirements"].append(
         dict(text=line, result="met", inventory_key="synthetic.language.a")))
     reject(world)
@@ -463,8 +492,10 @@ def test_rejects_forged_met_for_a_requirement_absent_from_inventory():
 
 def test_rejects_honest_unknown_row():
     world = World()
-    line = "Synthetic requirement C: unlisted synthetic skill"
-    world.handoff["candidates"][0]["mandatory_qualification_lines"].append(line)
+    line = "Synthetic requirement C: unlisted synthetic skill required"
+    row = world.handoff["candidates"][0]
+    row["qualification_lines"].append(line)
+    row["mandatory_qualification_lines"].append(line)
     edit_package(world, lambda p: p["requirements"].append(
         dict(text=line, result="unknown", inventory_key=None)))
     reject(world)
@@ -473,7 +504,9 @@ def test_rejects_honest_unknown_row():
 def test_rejects_honest_unmet_row():
     world = World()
     line = "Synthetic requirement Z: synthetic licence mandatory"
-    world.handoff["candidates"][0]["mandatory_qualification_lines"].append(line)
+    row = world.handoff["candidates"][0]
+    row["qualification_lines"].append(line)
+    row["mandatory_qualification_lines"].append(line)
     edit_package(world, lambda p: p["requirements"].append(
         dict(text=line, result="unmet", inventory_key="synthetic.licence.z")))
     reject(world)
@@ -817,7 +850,8 @@ def direct(world, **override):
     sources, inputs, evidence = world.build()
     kwargs = dict(expected_package_sha256=digest(package),
                   expected_inventory_sha256=digest(inventory), envelope_id="env-synthetic-1",
-                  generation=3, country=COUNTRY, matching_rule_version=MATCHING_RULE, now=NOW)
+                  generation=3, country=COUNTRY, matching_rule_version=MATCHING_RULE, now=NOW,
+                  qualification_source=world.qualification_source)
     kwargs.update(override)
     return evaluate_inventory_eligibility(package, inventory, handoff,
                                           evidence.country_attestation, inputs.manifest, **kwargs)
@@ -826,8 +860,10 @@ def direct(world, **override):
 def test_validator_returns_only_recompilation_pins():
     world = World()
     result = direct(world)
-    assert result == EligibilityResult(world.template["execution_id"],
-                                       digest(encode(world.snapshot)))
+    assert isinstance(result, EligibilityResult)
+    assert result.execution_id == world.template["execution_id"]
+    assert result.snapshot_sha256 == digest(encode(world.snapshot))
+    assert result.vacancy.source_record_sha256 == digest(world.qualification_source.record)
     assert "synthetic" not in repr(result)
 
 

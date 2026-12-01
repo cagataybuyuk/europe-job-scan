@@ -13,9 +13,10 @@ import hmac
 import json
 
 from ejs.services.execution_manifest import (
-    MAX_MANIFEST_BYTES, _TARGET_KEYS, _utc, load_execution_manifest,
+    MAX_MANIFEST_BYTES, _utc, load_execution_manifest,
 )
-from ejs.services.inventory_eligibility import bind_f05_vacancy, evaluate_inventory_eligibility
+from ejs.services.f05_qualification_source import QualificationSource
+from ejs.services.inventory_eligibility import evaluate_inventory_eligibility
 from ejs.services.reviewed_manifest_compiler import compile_reviewed_manifest
 from ejs.services.standing_envelope import (
     _ENVELOPE_KEYS, _INDEX_KEYS, ENVELOPE_SCHEMA, INDEX_SCHEMA, BatchApprovalSources,
@@ -31,6 +32,7 @@ class AdmissionEvidence:
     snapshot: bytes
     handoff: bytes
     country_attestation: bytes
+    qualification_source: QualificationSource | None = None
 
 
 @dataclass(frozen=True, repr=False)
@@ -39,6 +41,7 @@ class AdmissionDecision:
     binding: BatchBinding
     execution_id: str
     manifest_sha256: str
+    source_record_sha256: str
 
 
 def _require(condition: object) -> None:
@@ -61,7 +64,7 @@ def _admit(sources: BatchApprovalSources, inputs: BatchInputs, evidence: Admissi
         expected_inventory_sha256=envelope["inventory_sha256"],
         envelope_id=binding.envelope_id, generation=binding.generation,
         country=envelope["country"], matching_rule_version=envelope["matching_rule_version"],
-        now=now,
+        now=now, qualification_source=evidence.qualification_source,
     )
     template_sha256 = hashlib.sha256(inputs.template).hexdigest()
     # S1 already binds the input country to the envelope; restate it here because
@@ -80,15 +83,12 @@ def _admit(sources: BatchApprovalSources, inputs: BatchInputs, evidence: Admissi
     # Enforce authorization chronology independently: envelope issuance cannot
     # precede any evidence, attestation, snapshot or preparation timestamp it authorizes.
     issued = _utc(envelope["issued_at"])
-    package = json.loads(inputs.eligibility.decode("utf-8"))
-    target = {key: getattr(manifest, key) for key in _TARGET_KEYS}
-    vacancy = bind_f05_vacancy(evidence.handoff, target,
-                               expected_handoff_sha256=package["handoff_sha256"], now=now)
+    vacancy = eligibility.vacancy
     attested_at = _utc(json.loads(evidence.country_attestation.decode("utf-8"))["attested_at"])
     snapshot_issued_at = _utc(json.loads(evidence.snapshot.decode("utf-8"))["issued_at"])
-    _require(max(vacancy.observed_at, attested_at, snapshot_issued_at,
+    _require(max(vacancy.observed_at, vacancy.source_reviewed_at, attested_at, snapshot_issued_at,
                  manifest.observed_at, manifest.prepared_at) <= issued)
-    return AdmissionDecision(binding, manifest.execution_id, manifest.sha256)
+    return AdmissionDecision(binding, manifest.execution_id, manifest.sha256, vacancy.source_record_sha256)
 
 
 def admit_standing_batch(sources: BatchApprovalSources, inputs: BatchInputs,

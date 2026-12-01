@@ -75,6 +75,7 @@ def test_drafted_files_published_into_the_test_root_are_admitted(tmp_path, monke
     rig = Rig(tmp_path, monkeypatch)
     world = make_world()
     manifest = rig.add(world)
+    rig.write_source(world.template["target"], world.qualification_source.record)
     _, envelope, index = approval_records(rig.worlds, rig.packages, 3)
     digests = write_draft(out, envelope, index)
     for name in FILES:  # the owner's publication, here into the synthetic tree only

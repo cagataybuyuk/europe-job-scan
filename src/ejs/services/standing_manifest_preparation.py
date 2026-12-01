@@ -8,6 +8,7 @@ from ejs.services.execution_manifest import (
     MAX_MANIFEST_BYTES, ExecutionManifest, _TARGET_KEYS, _exact_object, _step, _utc,
     form_fingerprint, load_execution_manifest,
 )
+from ejs.services.f05_qualification_source import QualificationSource
 from ejs.services.inventory_eligibility import BoundVacancy, bind_f05_vacancy
 from ejs.services.reviewed_manifest_compiler import _decode, compile_reviewed_manifest
 
@@ -34,6 +35,7 @@ class StandingManifestReview:
     registry: ReviewedBytes
     snapshot: ReviewedBytes
     cv: bytes
+    qualification_source: QualificationSource | None = None
 
 
 @dataclass(frozen=True, repr=False)
@@ -59,7 +61,8 @@ def _prepare(review: StandingManifestReview, now: datetime) -> PreparedStandingM
     _require(manifest.pass_kind == "submit")
     target = {key: getattr(manifest, key) for key in _TARGET_KEYS}
     vacancy = bind_f05_vacancy(review.handoff.raw, target,
-                               expected_handoff_sha256=review.handoff.sha256, now=now)
+                               expected_handoff_sha256=review.handoff.sha256, now=now,
+                               qualification_source=review.qualification_source)
     obs = _exact_object(_decode(review.observation.raw, MAX_MANIFEST_BYTES, review.observation.sha256),
                         _OBSERVATION_KEYS)
     _require(obs["schema_version"] == OBSERVATION_SCHEMA and obs["final_page_observed"] is True
