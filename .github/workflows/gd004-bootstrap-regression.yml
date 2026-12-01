@@ -14,3 +14,21 @@ jobs:
       - name: Verify helpers on Windows PowerShell 5.1
         shell: powershell
         run: ./tests/scripts/test_gd004_bootstrap.ps1
+
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Verify helpers on the exact PR head
+        if: github.event_name == 'pull_request'
+        shell: powershell
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          $actual = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actual -ne $env:PR_HEAD_SHA) {
+            throw 'Exact head checkout did not match the PR head'
+          }
+          git show -s --format='commit=%H tree=%T' HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot record the exact head tree' }
+          ./tests/scripts/test_gd004_bootstrap.ps1
