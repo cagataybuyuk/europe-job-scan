@@ -140,14 +140,25 @@ requires new lineage and review, not reuse of an earlier approval.
 
 ### HTTP capture evidence for Route B
 
-F05 uses the existing authorized HTTPS GET and single-use budget. The live transport accepts only HTTP/1.0
-or HTTP/1.1 final `200` responses with a single positive decimal Content-Length at most 1,000,000 bytes.
-It checks the original protocol token and framing before a bounded read, then requires the actual length to
-match. Transfer-Encoding, range responses, non-identity encoding, malformed framing, early EOF and interrupted
-reads cannot produce capture evidence. A JSON prefix or a digest alone never counts as a capture.
+F05 uses the existing authorized HTTPS GET and single-use budget. It accepts final `200` responses with
+one of two forms of framing:
+
+* HTTP/1.0 or HTTP/1.1 with a single positive decimal `Content-Length` and an exact body length match.
+* HTTP/1.1 with one `Transfer-Encoding` field containing only `chunked` and no `Content-Length`.
+  The transport validates each hexadecimal size, exact data length and CRLF delimiter. It requires the zero
+  chunk and the final empty CRLF after the trailer section. Valid unknown extensions and permitted trailer
+  fields are discarded. Framing and content metadata such as `Content-Language` are rejected in trailers.
+
+Both paths cap the body at 1,000,000 bytes and reject range responses, non-identity encoding, and malformed
+or incomplete framing. The chunked path also caps data chunks at 4,096, size and trailer lines at 8,192
+bytes including CRLF, total framing overhead at 131,072 bytes, and trailer fields at 32. Both paths use one
+monotonic deadline from before the status line through the end of the response, including any trailers.
+Each underlying read is limited to the remaining time from the existing timeout.
+Unsupported transfer codings, combined framing and close-delimited bodies cannot produce capture evidence.
 
 For a capture framing rejection, the private `attempt_finished` journal event also includes `capture_rejection`.
 Its `reason` is a fixed code such as `missing_content_length`, `transfer_encoding_present`, or `body_length_mismatch`.
+The chunked path adds `malformed_chunked`, `incomplete_chunked`, `chunked_limit_exceeded` and `chunked_read_timeout`.
 It reports the first rejecting check. A single multipart byte-range content type takes precedence over generic
 header defects. The Transfer-Encoding check precedes the Content-Length checks.
 Its optional `http_status` is the numeric status parsed for that response. The existing `detail_http_incomplete`
@@ -155,8 +166,15 @@ classification remains. The diagnostic excludes raw header values, reason phrase
 Successful captures and generic transport errors omit the field. Independent verification still requires complete
 capture evidence and the owner's separately retained receipt.
 
-`capture_run_id` identifies a measured run. Its journal finish event and manifest entry retain
-`EJS-F05-HTTP-CAPTURE-1`, the original HTTP version, framing, declared bytes, measured bytes and raw digest.
+`capture_run_id` identifies a measured run. The journal finish event and manifest entry bind the same
+`http_capture` object, measured body length and SHA-256 of the stored body. The exact `http_capture` fields are:
+
+* `EJS-F05-HTTP-CAPTURE-1` in `schema_version`, the original `http_version`, `framing` set to `content-length`,
+  and `declared_bytes` equal to the measured body length. Existing records keep their original format.
+* `EJS-F05-HTTP-CAPTURE-2` in `schema_version`, `http_version` set to `HTTP/1.1`, `framing` set to `chunked`,
+  and `decoded_bytes` equal to the measured body length. The stored bytes are the unmodified payload after
+  removing the chunk framing.
+
 The attempt is keyed by run and allowlist sequence, with the exact API URL and UTC completion captured.
 The owner records the attempt receipt digest from the completed journal before exposing it to package writers.
 A replay, old archive without the independently retained receipt, or a half-written attempt cannot be published

@@ -14,13 +14,13 @@ from unittest.mock import patch
 import pytest
 
 from ejs.apps.evidence_review import __main__ as review_cli
-from ejs.services import detail_verification as dv, inventory_eligibility, standing_guard
+from ejs.services import detail_verification as dv, f05_capture_transport, inventory_eligibility, standing_guard
 from ejs.services.f05_capture_transport import (
     CaptureFramingError, DetailResponse, F05CaptureTransport, _DetailConnection,
 )
 from ejs.services.f05_qualification_source import (
     DETAIL_FILENAME, INCOMPLETE, QualificationSource,
-    build_qualification_source_record, capture_receipt_sha256, qualification_record_name,
+    build_qualification_source_record, capture_receipt_sha256, qualification_record_name, verify_qualification_source,
 )
 from tests import test_function05_detail_verification as f05
 from tests.test_function05_detail_verification import files  # noqa: F401
@@ -38,26 +38,39 @@ class _Socket(io.BytesIO):
 
     def __init__(self, raw, timeout=False):
         super().__init__(raw)
-        self.timeout = timeout
+        self._body_start = raw.index(b"\r\n\r\n") + 4 if timeout else None
+        self._read_timeout = None
 
     def makefile(self, *args, **kwargs):
         return self
 
-    def read(self, size=-1):
-        if self.timeout:
-            raise TimeoutError("synthetic early timeout")
-        return super().read(size)
+    def settimeout(self, timeout):
+        self._read_timeout = timeout
+
+    def gettimeout(self):
+        return self._read_timeout
+
+    def read1(self, size=-1):
+        if self._body_start is not None:
+            remaining = self._body_start - self.tell()
+            if not remaining:
+                raise TimeoutError("synthetic early timeout")
+            size = min(size, remaining)
+        return super().read1(size)
 
 
 class _Opener:
-    def __init__(self, url, wire, timeout, calls):
+    def __init__(self, url, wire, timeout, calls, socket_factory):
         self.url, self.wire, self.timeout, self.calls = url, wire, timeout, calls
+        self.socket_factory = socket_factory
 
     def open(self, request, *, timeout):
         assert request.full_url == self.url and request.get_method() == "GET"
         assert request.get_header("Accept-encoding") == "identity"
         self.calls.append(request.full_url)
-        response = DetailResponse(_Socket(self.wire, self.timeout))
+        socket = self.socket_factory(self.wire, self.timeout)
+        socket.settimeout(timeout)
+        response = DetailResponse(socket)
         response.begin()
         return response
 
@@ -75,7 +88,8 @@ def capture(files):
     owner_allowlist_pin = dv.allowlist_digest(allowlist)
 
     def run(lines=LINES, *, status="200 OK", protocol="HTTP/1.1", headers=None,
-            payload=None, timeout=False, interrupted=None, measured=True, text=None):
+            payload=None, wire_body=None, timeout=False, interrupted=None, measured=True, text=None,
+            socket_factory=_Socket):
         html = "".join(f"<p>{escape(line)}</p>" for line in lines)
         target = {
             "ats_family": approved["ats"], "company": approved["tenant"], "posting_id": approved["posting_id"],
@@ -88,7 +102,7 @@ def capture(files):
             body = payload(body)
         if headers is None:
             headers = lambda size: f"Content-Length: {size}\r\n"
-        wire = f"{protocol} {status}\r\n{headers(len(body))}\r\n".encode() + body
+        wire = f"{protocol} {status}\r\n{headers(len(body))}\r\n".encode() + (wire_body(body) if wire_body else body)
         capture_dir = base / "observed"
         calls = []
         opts = dict(now=lambda: OBSERVED, clock=f05.Clock(), sleep=lambda s: None)
@@ -96,7 +110,7 @@ def capture(files):
             opts["live_transport"] = f05.Net({approved["detail_url"]: f05.ok(body)})
         with ExitStack() as mutations:
             mutations.enter_context(patch("urllib.request.build_opener", return_value=
-                                          _Opener(approved["detail_url"], wire, timeout, calls)))
+                                          _Opener(approved["detail_url"], wire, timeout, calls, socket_factory)))
             if interrupted == "after-start":
                 real_start = cli._Journal.start
 
@@ -155,8 +169,8 @@ def bind_capture(folder, allow, target, raw, *, archive_journal=None, archive_ma
     ("comma", "invalid_content_length", 200),
     ("both-framing", "transfer_encoding_present", 200),
     ("bad-version", "unsupported_http_version", 200),
-    ("chunked", "transfer_encoding_present", 200),
-    ("short-chunked", "transfer_encoding_present", 200),
+    ("chunked-wrong-delimiter", "malformed_chunked", 200),
+    ("short-chunked", "incomplete_chunked", 200),
     ("bad-length", "invalid_content_length", 200),
     ("gzip", "non_identity_content_encoding", 200),
     ("empty-transfer", "transfer_encoding_present", 200),
@@ -182,10 +196,10 @@ def test_Y2_Y3_invalid_http_never_produces_capture(capture, variant, reason, sta
         "comma": dict(headers=lambda n: f"Content-Length: {n}, {n}\r\n"),
         "both-framing": dict(headers=lambda n: f"Transfer-Encoding: chunked\r\nContent-Length: {n}\r\n"),
         "bad-version": dict(protocol="HTTP/1.9"),
-        "chunked": dict(headers=lambda n: "Transfer-Encoding: chunked\r\n",
-                        payload=lambda raw: f"{len(raw):x}\r\n".encode() + raw + b"\r\n0\r\n\r\n"),
+        "chunked-wrong-delimiter": dict(headers=lambda n: "Transfer-Encoding: chunked\r\n",
+                                        wire_body=lambda raw: f"{len(raw):x}\r\n".encode() + raw + b"xx0\r\n\r\n"),
         "short-chunked": dict(headers=lambda n: "Transfer-Encoding: chunked\r\n",
-                              payload=lambda raw: f"{len(raw):x}\r\n".encode() + raw + b"\r\n0\r\n"),
+                              wire_body=lambda raw: f"{len(raw):x}\r\n".encode() + raw + b"\r\n0\r\n"),
         "bad-length": dict(headers=lambda n: f"Content-Length: +{n}\r\n"),
         "gzip": dict(headers=lambda n: f"Content-Length: {n}\r\nContent-Encoding: gzip\r\n"),
         "empty-transfer": dict(headers=lambda n: f"Content-Length: {n}\r\nTransfer-Encoding:\r\n"),
@@ -200,7 +214,11 @@ def test_Y2_Y3_invalid_http_never_produces_capture(capture, variant, reason, sta
         "unparsed-status": dict(protocol=" HTTP/1.1"),
         "unparsed-after-continue": dict(status="100 Continue\r\n\r\n HTTP/1.1 200 OK"),
     }
-    folder, allow, target, raw = capture(**options[variant])
+    assert_capture_rejected(capture(**options[variant]), reason, status)
+
+
+def assert_capture_rejected(result, reason, status):
+    folder, allow, target, raw = result
     assert not list((folder / "raw").iterdir())
     entry, = json.loads((folder / "evidence-manifest.json").read_bytes())["entries"]
     assert entry["outcome"] != "ok" and entry["sha256"] is None and "http_capture" not in entry
@@ -220,6 +238,245 @@ def test_Y2_Y3_invalid_http_never_produces_capture(capture, variant, reason, sta
         assert finish["capture_rejection"] == expected
     with pytest.raises(PermissionError):
         bind_capture(folder, allow, target, raw)
+
+
+def _chunked_headers(_):
+    return "tRaNsFeR-EnCoDiNg:\tChUnKeD \t\r\n"
+
+
+def _wire_chunk(data, extension=b""):
+    return f"{len(data):X}".encode() + extension + b"\r\n" + data + b"\r\n"
+
+
+def _chunked_body(raw):
+    return (_wire_chunk(raw[:31], b'; flag ; note="a;b\\\"c"') + _wire_chunk(raw[31:])
+            + b"00; end\r\nX-Synthetic: ignored\r\n\r\n")
+
+
+@pytest.mark.parametrize("at_limit", (False, True))
+def test_r8_complete_chunked_evidence_binds_decoded_bytes(capture, at_limit):
+    folder, allow, target, raw = capture(
+        headers=_chunked_headers, wire_body=_chunked_body,
+        payload=lambda body: body.ljust(1_000_000, b" ") if at_limit else body,
+    )
+    record = json.loads(bind_capture(folder, allow, target, raw).record)
+    frame = dict(schema_version="EJS-F05-HTTP-CAPTURE-2", http_version="HTTP/1.1",
+                 framing="chunked", decoded_bytes=len(raw))
+    entry, = json.loads((folder / "evidence-manifest.json").read_bytes())["entries"]
+    _, _, finish, _ = map(json.loads, (folder / "attempt-journal.jsonl").read_bytes().splitlines())
+    assert record["http_capture"] == entry["http_capture"] == finish["http_capture"] == frame
+    assert record["body_bytes"] == entry["bytes"] == finish["response_bytes"] == len(raw)
+    assert record["detail_sha256"] == entry["sha256"] == finish["response_sha256"] == digest(raw)
+    assert (folder / finish["stored_as"]).read_bytes() == raw
+    assert "capture_rejection" not in finish
+
+
+@pytest.mark.parametrize(("protocol", "headers", "reason"), (
+    ("HTTP/1.0", "Transfer-Encoding: chunked\r\n", "transfer_encoding_present"),
+    ("HTTP/1.1", "Transfer-Encoding: \r\n", "transfer_encoding_present"),
+    ("HTTP/1.1", "Transfer-Encoding: gzip\r\n", "transfer_encoding_present"),
+    ("HTTP/1.1", "Transfer-Encoding: gzip, chunked\r\n", "transfer_encoding_present"),
+    ("HTTP/1.1", "Transfer-Encoding: chunked, gzip\r\n", "transfer_encoding_present"),
+    ("HTTP/1.1", "Transfer-Encoding: chunked, chunked\r\n", "transfer_encoding_present"),
+    ("HTTP/1.1", "Transfer-Encoding: chunked,\r\n", "transfer_encoding_present"),
+    ("HTTP/1.1", "Transfer-Encoding: chunked; a=b\r\n", "transfer_encoding_present"),
+    ("HTTP/1.1", "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n", "transfer_encoding_present"),
+    ("HTTP/1.1", "Transfer-Encoding: chunked\n", "malformed_headers"),
+    ("HTTP/1.1", "Transfer-Encoding: chunked\r\nX-Synthetic: \x00\r\n", "malformed_headers"),
+    ("HTTP/1.1", "Transfer-Encoding: chunked\r\nContent-Encoding: gzip\r\n", "non_identity_content_encoding"),
+    ("HTTP/1.1", "Transfer-Encoding: chunked\r\nContent-Range: bytes 0-2/10\r\n", "content_range_present"),
+))
+def test_r8_disallowed_transfer_headers(capture, protocol, headers, reason):
+    assert_capture_rejected(capture(protocol=protocol, headers=lambda _: headers, wire_body=_chunked_body),
+                            reason, 200)
+
+
+@pytest.mark.parametrize(("wire", "reason"), (
+    (b"+2\r\n{}\r\n0\r\n\r\n", "malformed_chunked"),
+    (b"0x2\r\n{}\r\n0\r\n\r\n", "malformed_chunked"),
+    (b"0_2\r\n{}\r\n0\r\n\r\n", "malformed_chunked"),
+    (b'2; comment="unclosed\r\n{}\r\n0\r\n\r\n', "malformed_chunked"),
+    (b"2\n{}\r\n0\r\n\r\n", "malformed_chunked"),
+    (b"2\r\n{}\r\n0\r\n\n", "malformed_chunked"),
+    (b"3\r\n{}", "incomplete_chunked"),
+    (b"2\r\n{}\r\n", "incomplete_chunked"),
+    (b"2\r\n{}\r\n0\r\nX-Synthetic: unfinished\r\n", "incomplete_chunked"),
+    (b"2\r\n{}\r\n0\r\n folded\r\n\r\n", "malformed_chunked"),
+    (b"2\r\n{}\r\n0\r\nmissing-colon\r\n\r\n", "malformed_chunked"),
+    (b"2\r\n{}\r\n0\r\ncontent-LENGTH: 2\r\n\r\n", "malformed_chunked"),
+    (b"0\r\n\r\n", "body_length_mismatch"),
+))
+def test_r8_bad_chunked_body_cannot_establish_evidence(capture, wire, reason):
+    assert_capture_rejected(capture(headers=_chunked_headers, wire_body=lambda _: wire), reason, 200)
+
+
+def _wire_urllib(monkeypatch, stream):
+    def connect(connection):
+        connection.sock = SimpleNamespace(makefile=stream.makefile, sendall=lambda data: None,
+                                          close=lambda: None, settimeout=stream.settimeout,
+                                          gettimeout=lambda: connection.timeout)
+
+    monkeypatch.setattr(_DetailConnection, "connect", connect)
+    return F05CaptureTransport(), dv.detail_url("ExampleCo", "744000000000001")
+
+
+_CHUNKED_RESPONSE_HEADERS = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+
+@pytest.mark.parametrize("over_limit", (False, True))
+@pytest.mark.parametrize("limit", ("body", "chunks", "size-line", "framing", "trailers"))
+def test_r8_chunked_resource_limits(monkeypatch, limit, over_limit):
+    extra = int(over_limit)
+    body = b"x"
+    terminal = b"0\r\n\r\n"
+    if limit == "body":
+        body = b"x" * (1_000_000 + extra)
+        framed = _wire_chunk(body[:500_000]) + _wire_chunk(body[500_000:]) + terminal
+    elif limit == "chunks":
+        body *= 4_096 + extra
+        framed = _wire_chunk(b"x") * len(body) + terminal
+    elif limit == "size-line":
+        extension = b";" + b"a" * (8_188 + extra)
+        framed = _wire_chunk(body, extension) + terminal
+    elif limit == "framing":
+        # Leave ten framing bytes for the size line, data delimiter, zero line and blank line.
+        trailer = b"X:" + b"a" * 8_188 + b"\r\n"
+        framed = _wire_chunk(body) + b"0\r\n" + trailer * 15 + trailer[:8_180 + extra] + b"\r\n\r\n"
+    else:
+        framed = _wire_chunk(body) + b"0\r\n" + b"X: a\r\n" * (32 + extra) + b"\r\n"
+    transport, url = _wire_urllib(monkeypatch, _Socket(_CHUNKED_RESPONSE_HEADERS + framed))
+    if over_limit:
+        with pytest.raises(CaptureFramingError) as rejected:
+            transport(url, {}, 20)
+        assert rejected.value.diagnostic() == {"reason": "chunked_limit_exceeded", "http_status": 200}
+        assert transport.take_frame(url) is None
+    else:
+        assert transport(url, {}, 20) == (200, body)
+        assert transport.take_frame(url).body_bytes == len(body)
+
+
+def test_r8_oversized_hex_fails_before_requesting_chunk_data(monkeypatch):
+    class SizeOnly(_Socket):
+        def read1(self, size):
+            if not self.tell():
+                return super().read1(len(_CHUNKED_RESPONSE_HEADERS))
+            assert self.tell() == len(_CHUNKED_RESPONSE_HEADERS)
+            assert 0 < size <= 8_192
+            return super().read1(size)
+
+    stream = SizeOnly(_CHUNKED_RESPONSE_HEADERS + b"f" * 8_190 + b"\r\n")
+    transport, url = _wire_urllib(monkeypatch, stream)
+    with pytest.raises(CaptureFramingError) as rejected:
+        transport(url, {}, 20)
+    assert rejected.value.diagnostic() == {"reason": "chunked_limit_exceeded", "http_status": 200}
+    assert transport.take_frame(url) is None
+
+
+@pytest.mark.parametrize("mode", ("complete", "slow-drip", "socket-timeout"))
+def test_r8_chunked_read_deadline(monkeypatch, mode):
+    class SlowStream(_Socket):
+        def __init__(self, wire):
+            super().__init__(wire)
+            self.elapsed = 0
+            self.timeouts = []
+
+        def settimeout(self, timeout):
+            self.timeouts.append(timeout)
+
+        def read1(self, size):
+            if not self.tell():
+                return super().read1(len(_CHUNKED_RESPONSE_HEADERS))
+            if mode == "socket-timeout":
+                raise TimeoutError("synthetic private exception")
+            self.elapsed += 0.25 if mode == "slow-drip" else 0.0625
+            return super().read1(min(1, size))
+
+    stream = SlowStream(_CHUNKED_RESPONSE_HEADERS + _wire_chunk(b"x") + b"0\r\n\r\n")
+    monkeypatch.setattr(f05_capture_transport, "monotonic", lambda: stream.elapsed)
+    transport, url = _wire_urllib(monkeypatch, stream)
+    if mode == "complete":
+        assert transport(url, {}, 1) == (200, b"x")
+        assert transport.take_frame(url).body_bytes == 1
+        assert transport.take_frame(url) is None
+        assert stream.timeouts == [1] + [1 - i * 0.0625 for i in range(11)]
+    else:
+        with pytest.raises(CaptureFramingError) as rejected:
+            transport(url, {}, 1)
+        assert rejected.value.diagnostic() == {"reason": "chunked_read_timeout", "http_status": 200}
+        assert stream.timeouts == [1] + ([1, 0.75, 0.5, 0.25] if mode == "slow-drip" else [1])
+        assert transport.take_frame(url) is None
+
+
+@pytest.mark.parametrize(("mode", "durations", "reason"), (
+    ("status-line", (11, 10, 0, 0, 0, 0, 0), None),
+    ("headers", (1, 1, 10, 9, 0, 0, 0), None),
+    ("chunked-body", (1, 1, 5, 7, 7, 0, 0), "chunked_read_timeout"),
+    ("trailer-end", (1, 1, 4, 4, 4, 3, 4), "chunked_read_timeout"),
+    ("content-length-body", (1, 1, 5, 7, 7), None),
+    ("complete", (1, 1, 4, 4, 4, 3, 2), None),
+))
+def test_r9_one_read_deadline_for_all_response_phases(capture, monkeypatch, mode, durations, reason):
+    trailer = b"X-Synthetic: ignored\r\n\r\n"
+    streams = []
+
+    class TimedStream(_Socket):
+        def __init__(self, wire, timeout):
+            super().__init__(wire, timeout)
+            status_end = wire.index(b"\r\n") + 2
+            headers_end = wire.index(b"\r\n\r\n") + 4
+            boundaries = [5, status_end, status_end + 8, headers_end]
+            if mode != "content-length-body":
+                boundaries.extend((len(wire) - len(trailer), len(wire) - 2))
+            self._segments = iter(zip([*boundaries, len(wire)], durations, strict=True))
+            self._segment_end = 0
+            self.elapsed = 0
+            self.read_limits = []
+            self.blocked = False
+            streams.append(self)
+
+        def read1(self, size):
+            if self.tell() == self._segment_end:
+                self._segment_end, duration = next(self._segments)
+                limit = self.gettimeout()
+                self.read_limits.append(limit)
+                if duration >= limit:
+                    self.blocked = True
+                    self.elapsed += limit
+                    raise TimeoutError("synthetic read stopped by socket timeout")
+                self.elapsed += duration
+            return super().read1(min(size, self._segment_end - self.tell()))
+
+    monkeypatch.setattr(f05_capture_transport, "monotonic", lambda: streams[-1].elapsed)
+    options = {} if mode == "content-length-body" else {
+        "headers": _chunked_headers,
+        "wire_body": lambda raw: _wire_chunk(raw) + b"0\r\n" + trailer,
+    }
+    result = capture(socket_factory=TimedStream, **options)
+    stream, = streams
+    expected_limits = []
+    remaining = 20
+    for duration in durations:
+        expected_limits.append(remaining)
+        remaining -= duration
+        if remaining <= 0:
+            break
+    assert stream.read_limits == expected_limits
+    if mode == "complete":
+        assert stream.elapsed == 19 and not stream.blocked
+        assert bind_capture(*result)
+    else:
+        assert stream.elapsed == 20 and stream.blocked
+        assert_capture_rejected(result, reason, 200)
+
+
+@pytest.mark.parametrize("field", (b"Content-Language", b"cOnTeNt-LaNgUaGe", b"X-Synthetic"))
+def test_r9_rejects_content_language_trailers(capture, field):
+    result = capture(headers=_chunked_headers,
+                     wire_body=lambda raw: _wire_chunk(raw) + b"0\r\n" + field + b": en\r\n\r\n")
+    if field == b"X-Synthetic":
+        assert bind_capture(*result)
+    else:
+        assert_capture_rejected(result, "malformed_chunked", 200)
 
 
 def test_capture_rejection_does_not_expose_wire_values(capture, capsys):
@@ -353,6 +610,90 @@ def look_at_rig(rig, worlds, monkeypatch, *, handoff_pin=None):
                       *pin(folder / "country-attestation.json")]
     status = review_cli.main(arguments)
     return status, json.loads((output / "evidence-review-report.json").read_bytes()) if status == 0 else None
+
+
+@pytest.mark.parametrize("invalid_record", (False, True))
+def test_r8_chunked_evidence_reaches_both_independent_verification_paths(capture, rig, monkeypatch, invalid_record):
+    world = captured_world(capture, LINES, headers=_chunked_headers, wire_body=_chunked_body)
+    set_package(world, LINES)
+    manifest = rig.add(world)
+    rig.publish()
+    if invalid_record:
+        record = json.loads(world.qualification_source.record)
+        record["http_capture"]["declared_bytes"] = record["body_bytes"]
+        path = rig.approval / qualification_record_name(world.template["target"])
+        private_write(path, encode(record), 0o644)
+        with pytest.raises(PermissionError, match="STANDING_GUARD_DENIED"):
+            standing_guard.StandingRun(rig.root, rig.cv_dir, manifest, rig.clock)
+    else:
+        standing_guard.StandingRun(rig.root, rig.cv_dir, manifest, rig.clock).check("synthetic")
+    status, review = look_at_rig(rig, [world], monkeypatch)
+    assert status == 0
+    assert review["targets"][0]["exceptions"] == ([INCOMPLETE] if invalid_record else [])
+    assert review["targets"][0]["status"] == ("not_reviewable" if invalid_record else "reviewable")
+
+
+@pytest.mark.parametrize("change", (
+    "v1-with-decoded-bytes", "v2-with-declared-bytes", "wrong-framing", "wrong-http-version",
+    "unknown-version", "missing-size", "extra-size", "boolean-size", "zero-size", "wrong-size",
+))
+def test_r8_invalid_capture_schema_fails_with_matching_synthetic_pin(capture, change):
+    folder, allow, target, raw = capture(headers=_chunked_headers, wire_body=_chunked_body)
+    source = bind_capture(folder, allow, target, raw)
+    record = json.loads(source.record)
+    frame = record["http_capture"]
+    if change == "v1-with-decoded-bytes":
+        frame.update(schema_version="EJS-F05-HTTP-CAPTURE-1", framing="content-length")
+    elif change == "v2-with-declared-bytes":
+        frame["declared_bytes"] = frame.pop("decoded_bytes")
+    elif change in ("missing-size", "extra-size"):
+        if change == "missing-size":
+            del frame["decoded_bytes"]
+        else:
+            frame["declared_bytes"] = len(raw)
+    else:
+        key, value = {
+            "wrong-framing": ("framing", "content-length"),
+            "wrong-http-version": ("http_version", "HTTP/1.0"),
+            "unknown-version": ("schema_version", "EJS-F05-HTTP-CAPTURE-3"),
+            "boolean-size": ("decoded_bytes", True),
+            "zero-size": ("decoded_bytes", 0),
+            "wrong-size": ("decoded_bytes", len(raw) + 1),
+        }[change]
+        frame[key] = value
+
+    journal = [json.loads(line) for line in (folder / "attempt-journal.jsonl").read_bytes().splitlines()]
+    journal[2]["http_capture"] = frame
+    altered = b"\n".join(map(encode, journal)) + b"\n"
+    manifest = json.loads((folder / "evidence-manifest.json").read_bytes())
+    manifest["entries"][0]["http_capture"] = frame
+    pin = capture_receipt_sha256(altered, sequence=1, api_url=record["detail_url"])
+    with pytest.raises(PermissionError):
+        bind_capture(folder, allow, target, raw, archive_journal=altered,
+                     archive_manifest=encode(manifest), owner_pin=pin)
+
+    row, = json.loads((folder / "f06-handoff.json").read_bytes())["candidates"]
+    assert verify_qualification_source(source, target, row, NOW)[1] is None
+    assert verify_qualification_source(replace(source, record=encode(record)), target, row, NOW) == (None, INCOMPLETE)
+
+
+def test_r8_chunked_requires_original_owner_receipt_manifest_and_decoded_body(capture):
+    folder, allow, target, raw = capture(headers=_chunked_headers, wire_body=_chunked_body)
+    journal = [json.loads(line) for line in (folder / "attempt-journal.jsonl").read_bytes().splitlines()]
+    manifest = json.loads((folder / "evidence-manifest.json").read_bytes())
+    altered_finish = deepcopy(journal[2])
+    altered_finish["duration_ms"] += 1
+    altered_journal = b"\n".join(map(encode, [*journal[:2], altered_finish, journal[3]])) + b"\n"
+    manifest["entries"][0]["http_capture"]["decoded_bytes"] -= 1
+    for changes in (
+        dict(owner_pin=""),
+        dict(archive_journal=altered_journal),
+        dict(archive_manifest=encode(manifest)),
+    ):
+        with pytest.raises(PermissionError):
+            bind_capture(folder, allow, target, raw, **changes)
+    with pytest.raises(PermissionError):
+        bind_capture(folder, allow, target, raw[:-1] + b" ")
 
 
 @pytest.mark.parametrize("mode", ("B-01-C-01", "C-03"), ids=("B-01-C-01", "C-03"))
@@ -812,12 +1153,8 @@ def test_Y4_torn_journal_and_torn_raw_are_refused(capture):
 ))
 def test_Y2_Y3_actual_urllib_handler_preserves_wire_protocol(monkeypatch, protocol, response_class, reason):
     wire = _Socket(f"{protocol} 200 OK\r\nContent-Length: 00000002\r\n\r\n{{}}".encode())
-    connection_socket = SimpleNamespace(makefile=wire.makefile, sendall=lambda data: None, close=lambda: None)
-    monkeypatch.setattr(_DetailConnection, "connect",
-                        lambda connection: setattr(connection, "sock", connection_socket))
+    transport, url = _wire_urllib(monkeypatch, wire)
     monkeypatch.setattr(_DetailConnection, "response_class", response_class)
-    transport = F05CaptureTransport()
-    url = dv.detail_url("ExampleCo", "744000000000001")
     if reason is None:
         assert transport(url, {}, 1) == (200, b"{}")
         assert transport.take_frame(url).http_version == protocol
@@ -839,11 +1176,7 @@ def test_Y2_Y3_actual_urllib_handler_preserves_wire_protocol(monkeypatch, protoc
 def test_Y3_actual_urllib_rejects_folded_wire_headers(monkeypatch, headers, accepted):
     body = b" {}"
     wire = _Socket(b"HTTP/1.1 200 OK\r\n" + headers + b"\r\n" + body)
-    connection_socket = SimpleNamespace(makefile=wire.makefile, sendall=lambda data: None, close=lambda: None)
-    monkeypatch.setattr(_DetailConnection, "connect",
-                        lambda connection: setattr(connection, "sock", connection_socket))
-    transport = F05CaptureTransport()
-    url = dv.detail_url("ExampleCo", "744000000000001")
+    transport, url = _wire_urllib(monkeypatch, wire)
     if accepted:
         # Header checking stops before the body, where leading whitespace is valid.
         assert transport(url, {}, 1) == (200, body)
