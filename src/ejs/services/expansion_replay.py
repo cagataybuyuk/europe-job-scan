@@ -2,7 +2,7 @@
 
 The replay itself has no network, filesystem, queue or submission integration.
 ``live_replay_batch`` reads pages through an injected read-only carrier and only
-for pairs in ``LIVE_APPROVED_PAIRS``, which holds only the owner-approved pilot pair. The existing four-employer
+for pairs in ``LIVE_APPROVED_PAIRS``, which holds the owner-approved DEC-A08 pilot pairs. The existing four-employer
 pilot gate and transport are unchanged. Research counts are historical
 evidence, never a filter or a claim of current completeness.
 """
@@ -56,13 +56,14 @@ _SCOPE = tuple((tenant, country) for _, tenant, _, _ in RESEARCH for country in 
 _NAMES = {tenant: name for name, tenant, _, _ in RESEARCH}
 _ERROR = "EXPANSION_CHECKPOINT_REVIEW_REQUIRED"
 _PAGE_ERROR = "page_review_required"
-# Exact (tenant, country) pairs approved for live read-only collection. Owner decision of 26 Nov 2026:
-# one pilot pair. Widening this set needs a new owner approval in a reviewed change.
-LIVE_APPROVED_PAIRS: frozenset[tuple[str, str]] = frozenset({("KPMGNederland", "NL")})
+# DEC-A08, owner decision of 2 Dec 2026: Devoteam/NL and Sia/NL only.
+# One bounded live operation; total budget remains five GET attempts.
+# Changing this scope requires a new reviewed owner approval.
+LIVE_APPROVED_PAIRS: frozenset[tuple[str, str]] = frozenset({("Devoteam", "NL"), ("Sia", "NL")})
 LIVE_FEED_HOST = "api.smartrecruiters.com"
 # Total GET attempts (failures included) one live invocation may make; the owner-approved pilot ceiling.
 LIVE_MAX_REQUESTS = 5
-# Cumulative GET attempts one private bundle (one day's snapshot) may spend across all its invocations.
+# Cumulative GET attempts the DEC-A08 operation may spend across all its invocations.
 # Owner-approved pilot total; widening it is an owner decision.
 LIVE_BUNDLE_MAX_REQUESTS = LIVE_MAX_REQUESTS
 EVIDENCE_VERSION = 1
@@ -78,6 +79,7 @@ class Cursor:
     seen: tuple[str, ...] = ()
     status: str = "pending"
     error: str | None = None
+    first_page_size: int | None = None
 
 
 @dataclass(frozen=True)
@@ -115,6 +117,8 @@ def validate_checkpoint(checkpoint: Checkpoint) -> None:
                 or (c.total is not None and
                     (type(c.total) is not int or c.total < c.offset))
                 or (c.total is None and c.offset != 0)
+                or (c.first_page_size is not None and
+                    (type(c.first_page_size) is not int or not 0 < c.first_page_size <= min(c.offset, PAGE_SIZE)))
                 or c.status not in ("pending", "complete", "error")
                 or (c.status == "complete" and c.total != c.offset)
                 or (c.status != "complete" and c.total is not None
@@ -335,12 +339,12 @@ def live_replay_batch(checkpoint: Checkpoint, fetch: Callable[[str], bytes],
                       max_per_employer: int = MAX_PAGES_PER_EMPLOYER) -> ReplayResult:
     """Read live country pages through an injected carrier (normally ``HttpCarrier``).
 
-    Same validation, 5/60 ceilings, tenant isolation and checkpoint semantics as ``replay_batch``. Pairs outside
-    ``approved`` (default ``LIVE_APPROVED_PAIRS``; per tenant a prefix of ``COUNTRIES``) are never requested and stay pending. A carrier that is
+    Same validation, 5/60 ceilings, tenant isolation and checkpoint semantics as ``replay_batch``. An explicit
+    ``approved`` set may narrow ``LIVE_APPROVED_PAIRS`` and must be a country prefix per tenant. A carrier that is
     tighter than the batch ceilings stops the batch without marking a pair failed.
     """
     approved = LIVE_APPROVED_PAIRS if approved is None else approved
-    if type(approved) is not frozenset or not approved <= set(_SCOPE) or any(
+    if type(approved) is not frozenset or not approved <= LIVE_APPROVED_PAIRS or not approved <= set(_SCOPE) or any(
             {c for t, c in approved if t == tenant} != set(COUNTRIES[:sum(1 for t, _ in approved if t == tenant)])
             for tenant in {t for t, _ in approved}):
         # A tenant's countries advance in COUNTRIES order (see validate_checkpoint), so its approved set is a prefix.
@@ -361,20 +365,25 @@ def recheck_first_page(cursor: Cursor, fetch: Callable[[str], bytes],
     result proves nothing about unobserved pages, so no caller may claim an atomic snapshot from it.
     """
     pair = {"tenant": cursor.tenant, "country": cursor.country}
+    if (cursor.tenant, cursor.country) not in LIVE_APPROVED_PAIRS:
+        return {**pair, "status": "not_applicable", "reason": "outside_approved_scope"}
     if cursor.status != "complete" or not cursor.total:
         return {**pair, "status": "not_applicable", "reason": "empty_or_incomplete"}
+    first_size = cursor.first_page_size
+    if type(first_size) is not int or not 0 < first_size <= min(len(cursor.seen), PAGE_SIZE):
+        return {**pair, "status": "unreadable", "reason": "original_first_page_unverified"}
     try:
         begin_employer(cursor.tenant)
-        again, page = _page(Cursor(cursor.tenant, cursor.country),
-                            live_page(cursor.tenant, cursor.country,
-                                      fetch(live_page_url(cursor.tenant, cursor.country, 0))))
+        again, _ = _page(Cursor(cursor.tenant, cursor.country),
+                         live_page(cursor.tenant, cursor.country,
+                                   fetch(live_page_url(cursor.tenant, cursor.country, 0))))
     except (RequestBudgetError, PageLimitError):
         return {**pair, "status": "not_checked", "reason": "request_budget"}
     except (KeyError, DiscoveryError):
         return {**pair, "status": "unreadable", "reason": "recheck_page_rejected"}
     if again.total != cursor.total:
         return {**pair, "status": "drift", "reason": "total_changed"}
-    if again.seen != cursor.seen[:len(again.seen)]:
+    if again.seen != cursor.seen[:first_size]:
         return {**pair, "status": "drift", "reason": "first_page_identities_changed"}
     return {**pair, "status": "stable", "reason": "first_page_and_total_unchanged"}
 
@@ -413,6 +422,8 @@ def _replay(checkpoint: Checkpoint, read: Callable[[tuple[str, str, int]], objec
                 cursor = replace(cursor, status="error", error=_PAGE_ERROR)
                 blocked.add(cursor.tenant)
                 break
+            if approved is not None and cursor.offset == 0 and next_cursor.offset:
+                next_cursor = replace(next_cursor, first_page_size=next_cursor.offset)
             cursor = next_cursor
             for item in page:
                 identity = (cursor.tenant, item["posting_id"])

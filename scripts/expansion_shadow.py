@@ -110,8 +110,8 @@ def run_expansion(args: argparse.Namespace, parser: argparse.ArgumentParser, *,
                                    max_pages=reserved - reserve, max_per_employer=reserved - reserve)
         known = effective_rechecks(evidence)
         needs = [c for c in result.checkpoint.cursors
-                 if c.status == "complete" and c.total and known.get((c.tenant, c.country),
-                                                                      {"status": "not_checked"})["status"] == "not_checked"]
+                 if (c.tenant, c.country) in LIVE_APPROVED_PAIRS and c.status == "complete" and c.total
+                 and known.get((c.tenant, c.country), {"status": "not_checked"})["status"] == "not_checked"]
         rechecks = tuple(recheck_first_page(c, carrier, carrier.begin_employer) for c in needs)
         requests = tuple(e for e in carrier.log if e["status"] != "blocked")
         return result, LiveObservation(requests=requests, rechecks=rechecks)

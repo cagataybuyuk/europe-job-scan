@@ -108,7 +108,8 @@ def require_no_extended_acl(fd: int) -> None:
     raise ValueError("cannot verify effective owner-only live output access")
 
 
-def private_output_directory(path: Path, stack: ExitStack) -> int:
+def private_output_directory(path: Path, stack: ExitStack, *, initialize: bool | None = None) -> int:
+    """Open a private directory, optionally requiring fresh creation or an existing entry."""
     supplied = path.absolute()
     resolved = supplied.resolve()
     if supplied != resolved:
@@ -126,11 +127,14 @@ def private_output_directory(path: Path, stack: ExitStack) -> int:
     parent_fd = os.open(resolved.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         require_no_extended_acl(parent_fd)
+        if initialize is True:
+            os.mkdir(resolved.name, mode=0o700, dir_fd=parent_fd)
+            os.fsync(parent_fd)
+        elif initialize is None and not resolved.exists():
+            resolved.mkdir(mode=0o700, exist_ok=True)
+        directory_fd = os.open(resolved.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
     finally:
         os.close(parent_fd)
-    if not resolved.exists():
-        resolved.mkdir(mode=0o700, exist_ok=True)
-    directory_fd = os.open(resolved, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     stack.callback(os.close, directory_fd)
     info = os.fstat(directory_fd)
     if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:

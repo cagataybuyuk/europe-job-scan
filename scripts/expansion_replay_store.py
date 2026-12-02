@@ -8,6 +8,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import stat
 from typing import Callable
@@ -31,6 +32,7 @@ STORE_ERROR = "EXPANSION_STORE_REVIEW_REQUIRED"
 _SCHEMA = "EJS-EXPANSION-REPLAY-BUNDLE-1"
 _MAX_BYTES = 32_000_000
 _LOCK_NAME = ".expansion-replay.lock"
+_LIVE_CLAIM_NAME = "operation.json"
 _CURSOR_KEYS = {field.name for field in fields(Cursor)}
 _LISTING_KEYS = {"company", "role", "location", "url", "ats_kind", "source",
                  "tenant", "region", "posting_id"}
@@ -90,7 +92,8 @@ def _load_bundle(directory_fd: int, input_digest: str | None, live: bool = False
         raise ValueError(STORE_ERROR)
     cursors = []
     for row in data["cursors"]:
-        if type(row) is not dict or row.keys() != _CURSOR_KEYS or type(row["seen"]) is not list:
+        if (type(row) is not dict or row.keys() | {"first_page_size"} != _CURSOR_KEYS
+                or type(row["seen"]) is not list):
             raise ValueError(STORE_ERROR)
         cursors.append(Cursor(**{**row, "seen": tuple(row["seen"])}))
     checkpoint = Checkpoint(data["scope_version"], tuple(cursors))
@@ -120,12 +123,19 @@ def _load_bundle(directory_fd: int, input_digest: str | None, live: bool = False
     evidence = bundle.get("evidence")
     if live:
         validate_evidence(evidence)
+        observed = {(c.tenant, c.country) for c in checkpoint.cursors if c.first_page_size}
+        if any(check["status"] == "stable" and (check["tenant"], check["country"]) not in observed
+               for check in evidence["rechecks"]):
+            raise ValueError(STORE_ERROR)
     return checkpoint, bundle["listings"], evidence
 
 
 def _publish_bundle(directory_fd: int, checkpoint: Checkpoint, listings: list[dict[str, str]],
                     input_digest: str | None, evidence: dict | None = None) -> None:
     bundle = {"schema": _SCHEMA, "checkpoint": asdict(checkpoint), "listings": listings}
+    for row in bundle["checkpoint"]["cursors"]:
+        if row["first_page_size"] is None:
+            del row["first_page_size"]
     if input_digest is not None:
         bundle["input_sha256"] = input_digest
     if evidence is not None:
@@ -154,6 +164,30 @@ def _publish_file(directory_fd: int, name: str, raw: bytes) -> None:
     os.fsync(directory_fd)
 
 
+def _live_operation_directory() -> Path:
+    return Path(pwd.getpwuid(os.geteuid()).pw_dir) / ".local" / "state" / "ejs-dec-a08"
+
+
+def _load_live_evidence(operation_fd: int, binding: list, bundle_evidence: dict) -> dict:
+    with _private_file(operation_fd, _LIVE_CLAIM_NAME, os.O_RDONLY) as fd:
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            raw = stream.read(_MAX_BYTES + 1)
+    if len(raw) > _MAX_BYTES:
+        raise ValueError(STORE_ERROR)
+    state = decode_json(raw)
+    if (type(state) is not dict or state.keys() != {"binding", "evidence"}
+            or state["binding"] != binding or state["evidence"] != bundle_evidence):
+        raise ValueError(STORE_ERROR)
+    validate_evidence(state["evidence"])
+    return state["evidence"]
+
+
+def _publish_live_evidence(operation_fd: int, binding: list, evidence: dict) -> None:
+    validate_evidence(evidence)
+    raw = json.dumps({"binding": binding, "evidence": evidence}, ensure_ascii=False).encode("utf-8")
+    _publish_file(operation_fd, _LIVE_CLAIM_NAME, raw)
+
+
 def replay_private_batch(directory: Path, fixtures: dict[tuple[str, str, int], object] | None, *,
                          initialize: bool = False, max_pages: int = MAX_REQUESTS_PER_RUN,
                          max_per_employer: int = MAX_PAGES_PER_EMPLOYER,
@@ -165,14 +199,15 @@ def replay_private_batch(directory: Path, fixtures: dict[tuple[str, str, int], o
     """Run one batch and atomically commit progress with cumulative output.
 
     Without ``live`` the batch consumes ``fixtures``. A live caller passes ``live`` and ``fixtures=None``.
-    The bundle then also carries cumulative request accounting and recheck evidence. Before any request the
-    invocation's reservation is published durably, so a process that dies mid-run is charged its whole
-    reservation on recovery and the bundle budget can never be exceeded by unrecorded attempts. ``live`` gets
-    the checkpoint, the reservation and the evidence, and returns the result plus what it observed. When
-    ``live_needed`` says there is nothing to request, no reservation is made and the bundle is not rewritten.
+    The canonical operation state controls cumulative request accounting. Before any request the invocation's
+    reservation is published durably in both the canonical state and the bundle. After interruption, a matching
+    reservation is charged in full. Missing or mismatching state prevents resume. ``live`` gets the checkpoint,
+    the reservation and the evidence, and returns the result plus what it observed. When ``live_needed`` says
+    there is nothing to request, no reservation is made.
 
     Each call holds a process lock and reloads the owner-only bundle. Explicit
     initialization requires an absent bundle; resume requires an existing one.
+    Live calls also share a fixed DEC-A08 lock and a durable claim on one output directory.
     A bound workflow requires matching inputs on resume. Reports are rebuildable
     views, published under the same lock after the bundle is synchronized.
     """
@@ -184,6 +219,12 @@ def replay_private_batch(directory: Path, fixtures: dict[tuple[str, str, int], o
                 or (render_reports is not None and input_digest is None)):
             raise ValueError(STORE_ERROR)
         with ExitStack() as stack:
+            if live is not None:
+                if fixtures is not None or type(live_reserve) is not int or live_reserve < 0:
+                    raise ValueError(STORE_ERROR)
+                operation = _live_operation_directory()
+                if directory.is_relative_to(operation):
+                    raise ValueError(STORE_ERROR)
             directory_fd = private_output_directory(directory, stack)
             lock_fd = stack.enter_context(_private_file(directory_fd, _LOCK_NAME, os.O_RDWR | os.O_CREAT))
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -206,17 +247,25 @@ def replay_private_batch(directory: Path, fixtures: dict[tuple[str, str, int], o
                         continue
             recovered = False
             if live is not None:
-                if fixtures is not None or type(live_reserve) is not int or live_reserve < 0:
-                    raise ValueError(STORE_ERROR)
-                recovered = evidence is not None and evidence["in_flight"] is not None
-                evidence = settle_in_flight(evidence if evidence is not None else empty_evidence())
+                # Only a fresh canonical directory can start a new ledger.
+                operation_fd = private_output_directory(operation, stack, initialize=initialize)
+                lock_flags = os.O_RDWR | os.O_CREAT | os.O_EXCL if initialize else os.O_RDWR
+                operation_lock = stack.enter_context(_private_file(operation_fd, _LOCK_NAME, lock_flags))
+                fcntl.flock(operation_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                info = os.fstat(directory_fd)
+                binding = [str(directory), info.st_dev, info.st_ino, input_digest]
+                evidence = (empty_evidence() if initialize
+                            else _load_live_evidence(operation_fd, binding, evidence))
+                recovered = evidence["in_flight"] is not None
+                evidence = settle_in_flight(evidence)
                 reserved = (min(live_reserve, remaining_requests(evidence))
                             if live_needed is None or live_needed(checkpoint, evidence) else 0)
                 if reserved:
-                    _publish_bundle(directory_fd, checkpoint, listings, input_digest,
-                                    begin_invocation(evidence, reserved))
+                    reservation = begin_invocation(evidence, reserved)
+                    _publish_live_evidence(operation_fd, binding, reservation)
+                    _publish_bundle(directory_fd, checkpoint, listings, input_digest, reservation)
                     result, observation = live(checkpoint, reserved, evidence)
-                    evidence = record_invocation(begin_invocation(evidence, reserved), observation)
+                    evidence = record_invocation(reservation, observation)
                 else:
                     result = ReplayResult(checkpoint, (), 0, 0)
                 changed = bool(reserved)
@@ -227,6 +276,9 @@ def replay_private_batch(directory: Path, fixtures: dict[tuple[str, str, int], o
             listings.extend(result.listings)
             if initialize or changed or (live is not None and recovered):
                 _publish_bundle(directory_fd, result.checkpoint, listings, input_digest, evidence)
+                if live is not None:
+                    # Release unused reservation only after the completed bundle is durable.
+                    _publish_live_evidence(operation_fd, binding, evidence)
             if render_reports is not None:
                 payloads = render_reports(result.checkpoint, listings,
                                           *(() if live is None else (evidence,)))
