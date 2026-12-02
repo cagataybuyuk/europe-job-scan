@@ -1,14 +1,18 @@
 """FUNCTION-02 live-feed adapter tests. Every transport is a fake; the network is denied."""
+import fcntl
 import json
+import os
+import shutil
 import socket
 from urllib.parse import parse_qs, urlparse
 
 import pytest
 
+from ejs.services import expansion_replay
 from ejs.services.application_bridge import prepare_application_report
 from ejs.services.criteria_loader import load_criteria
 from ejs.services.expansion_replay import (
-    COUNTRIES, LIVE_BUNDLE_MAX_REQUESTS, LIVE_MAX_REQUESTS, RESEARCH, LiveObservation, begin_invocation,
+    COUNTRIES, LIVE_BUNDLE_MAX_REQUESTS, LIVE_MAX_REQUESTS, RESEARCH, Cursor, LiveObservation, begin_invocation,
     effective_rechecks, empty_evidence, initial_checkpoint, live_page, live_page_url, live_replay_batch,
     recheck_first_page, record_invocation, remaining_requests, replay_batch, settle_in_flight,
     spent_requests, validate_evidence,
@@ -64,7 +68,10 @@ def carrier(transport, **kw):
 
 def run(checkpoint, transport, approved, **kw):
     c = carrier(transport, **kw.pop("carrier_kw", {}))
-    return live_replay_batch(checkpoint, c, c.begin_employer, approved=frozenset(approved), **kw), c
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(expansion_replay, "LIVE_APPROVED_PAIRS",
+                      frozenset({(KPMG, "NL"), (KPMG, "IE"), (DEVO, "NL"), (DEVO, "IE")}))
+        return live_replay_batch(checkpoint, c, c.begin_employer, approved=frozenset(approved), **kw), c
 
 
 def test_url_uses_documented_lowercase_country_filter_and_page_size():
@@ -128,20 +135,35 @@ def test_only_approved_pairs_are_requested():
 
 def test_empty_approved_scope_makes_no_request():
     transport = Feed({})
-    result, c = run(initial_checkpoint(), transport, set())
+    c = carrier(transport)
+    result = live_replay_batch(initial_checkpoint(), c, c.begin_employer, approved=frozenset())
     assert (transport.urls, result.pages, c.total) == ([], 0, 0)
 
 
 @pytest.mark.parametrize("scope", [
     {("Rituals1", "NL")},                      # tenant outside the research scope
-    {(DEVO, "DE")},                            # skips NL and IE: would break the checkpoint ordering invariant
-    {(DEVO, "NL"), (DEVO, "DE")},
+    {(KPMG, "NL")},                            # research pair outside the live allowlist
+    {(DEVO, "NL"), (KPMG, "NL")},              # reject the entire set before any request
+    {(DEVO, "NL"), (DEVO, "IE")},              # valid research prefix outside the live allowlist
     {(KPMG, "FR")},
 ])
-def test_unapproved_or_out_of_order_scope_is_rejected(scope):
-    c = carrier(Feed({}))
+def test_unapproved_scope_is_rejected(scope):
+    transport = Feed({})
+    c = carrier(transport)
     with pytest.raises(ValueError, match="EXPANSION_LIVE_SCOPE_INVALID"):
         live_replay_batch(initial_checkpoint(), c, c.begin_employer, approved=frozenset(scope))
+    assert transport.urls == []
+
+
+@pytest.mark.parametrize("pairs", [{(DEVO, "IE")}, {(DEVO, "NL"), (DEVO, "DE")}])
+def test_approved_scope_must_preserve_country_prefix(monkeypatch, pairs):
+    monkeypatch.setattr(expansion_replay, "LIVE_APPROVED_PAIRS",
+                        frozenset((DEVO, country) for country in ("NL", "IE", "DE")))
+    transport = Feed({})
+    c = carrier(transport)
+    with pytest.raises(ValueError, match="EXPANSION_LIVE_SCOPE_INVALID"):
+        live_replay_batch(initial_checkpoint(), c, c.begin_employer, approved=frozenset(pairs))
+    assert transport.urls == []
 
 
 def test_pagination_across_pages_and_cross_country_dedup():
@@ -388,8 +410,9 @@ def test_projection_refuses_unverified_reports(tmp_path, tamper):
 # --- durable workflow (store + CLI) -------------------------------------------------------------
 
 @pytest.fixture
-def cli_inputs(tmp_path):
+def cli_inputs(tmp_path, monkeypatch):
     root = tmp_path.resolve()
+    monkeypatch.setattr(store, "_live_operation_directory", lambda: root / "operation")
     watchlist = _write(root / "scope.csv", "Employer,Primary Market,Reference URL\n" + "".join(
         f"{name},Synthetic market,https://jobs.smartrecruiters.com/{tenant}\n" for name, tenant, _, _ in RESEARCH))
     return watchlist, _write(root / "criteria.yaml", CRITERIA_YAML), root
@@ -403,7 +426,7 @@ def cli_args(cli_inputs, out, *extra):
 
 def test_default_live_scope_is_exactly_the_owner_approved_pilot():
     from ejs.services.expansion_replay import LIVE_APPROVED_PAIRS
-    assert LIVE_APPROVED_PAIRS == {("KPMGNederland", "NL")}
+    assert LIVE_APPROVED_PAIRS == {("Devoteam", "NL"), ("Sia", "NL")}
     assert LIVE_BUNDLE_MAX_REQUESTS == LIVE_MAX_REQUESTS == 5
 
 
@@ -543,6 +566,10 @@ def test_later_stable_recheck_cannot_erase_earlier_drift(cli_inputs, pilot):
     data["evidence"]["rechecks"] = [{"seq": 1, "tenant": KPMG, "country": "NL", "status": "drift", "reason": "total_changed"},
                                     {"seq": 1, "tenant": KPMG, "country": "NL", "status": "stable", "reason": "later"}]
     path.write_bytes((json.dumps(data, separators=(",", ":")) + "\n").encode())
+    claim = store._live_operation_directory() / store._LIVE_CLAIM_NAME
+    canonical = json.loads(claim.read_bytes())
+    canonical["evidence"] = data["evidence"]
+    claim.write_text(json.dumps(canonical), encoding="utf-8")
     assert run_cli(cli_inputs, out, Feed({})) == 1
     assert report_of(out)["snapshot_consistency"]["first_page_rechecks"][0]["status"] == "drift"
 
@@ -595,6 +622,8 @@ def test_process_killed_mid_invocation_is_charged_its_whole_reservation(cli_inpu
     with pytest.raises(KeyboardInterrupt):
         run_cli(cli_inputs, out, Killed(two_pages()), init=True)
     assert bundle_of(out)["evidence"]["in_flight"] == {"seq": 1, "reserved": 5}   # durable before the first GET
+    canonical = json.loads((store._live_operation_directory() / store._LIVE_CLAIM_NAME).read_bytes())
+    assert canonical["evidence"] == bundle_of(out)["evidence"]
     assert bundle_of(out)["listings"] == []
     after = Feed(two_pages())
     assert run_cli(cli_inputs, out, after) == 3                    # pair still pending, budget gone
@@ -613,6 +642,7 @@ def test_a_live_bundle_without_evidence_or_with_tampered_evidence_is_refused(cli
     original = path.read_bytes()
     data = json.loads(original)
     for tamper in (lambda d: d.pop("evidence"),
+                   lambda d: d["checkpoint"]["cursors"][0].pop("first_page_size"),
                    lambda d: d["evidence"]["invocations"][0]["requests"].extend([request()] * 3)):
         broken = json.loads(original)
         tamper(broken)
@@ -631,7 +661,7 @@ def test_requests_never_exceed_five_even_when_every_call_fails(cli_inputs, pilot
     assert len(feed_.urls) == 1              # no retry after a failure
 
 
-def test_recheck_detects_total_and_identity_drift():
+def test_recheck_detects_total_and_identity_drift(pilot):
     def go(first, again):
         calls = iter([first, again])
         c = carrier(lambda url, h, t: (200, next(calls)))
@@ -645,7 +675,7 @@ def test_recheck_detects_total_and_identity_drift():
     assert go(base, b"garbage")["status"] == "unreadable"
 
 
-def test_recheck_over_budget_is_not_a_failure():
+def test_recheck_over_budget_is_not_a_failure(pilot):
     calls = iter([feed("NL", total=1, ids=("a",))])
     c = carrier(lambda url, h, t: (200, next(calls)), max_requests=1)
     result = live_replay_batch(initial_checkpoint(), c, c.begin_employer, approved=PILOT, max_pages=1)
@@ -660,10 +690,11 @@ def test_drift_between_pages_stops_the_pair_and_the_run_exits_nonzero(cli_inputs
     assert project_for_application_bridge(report)["listings_kept"] == 0
 
 
-def test_restart_after_interruption_equals_uninterrupted_run(cli_inputs, approved):
+def test_restart_after_interruption_equals_uninterrupted_run(cli_inputs, approved, monkeypatch):
     full = cli_inputs[2] / "full"
     assert run_cli(cli_inputs, full, Feed(DAY1), init=True) == 4         # collected, but DEVO IE never rechecked
     interrupted = cli_inputs[2] / "interrupted"
+    monkeypatch.setattr(store, "_live_operation_directory", lambda: cli_inputs[2] / "interrupted-operation")
     assert run_cli(cli_inputs, interrupted, Feed({**DAY1, (DEVO, "nl", 0): 500}), init=True) == 1
     report = report_of(interrupted)
     assert report["coverage"]["counts"]["failed"] == 1 and report["listings_kept"] == 2
@@ -692,19 +723,6 @@ def test_failed_second_page_commits_first_page_progress_only_once(cli_inputs, ap
     run_cli(cli_inputs, out, first, init=True)                           # page 2 fails mid-pair
     assert len(bundle_of(out)["listings"]) == 101                        # 100 KPMG + 1 Devoteam committed
     assert first.urls.count(live_page_url(KPMG, "NL", 100)) == 1
-
-
-def test_daily_runs_use_separate_snapshots_and_never_touch_earlier_days(cli_inputs, approved):
-    day1, day2 = cli_inputs[2] / "2026-11-27", cli_inputs[2] / "2026-11-28"
-    run_cli(cli_inputs, day1, Feed(DAY1), init=True)
-    before = {p.name: p.read_bytes() for p in day1.iterdir() if p.name != store._LOCK_NAME}
-    changed = {**DAY1, (KPMG, "nl", 0): feed("NL", total=3, ids=("a", "b", "z"))}
-    run_cli(cli_inputs, day2, Feed(changed), init=True)               # a new day starts with its own budget
-    assert {p.name: p.read_bytes() for p in day1.iterdir() if p.name != store._LOCK_NAME} == before
-    ids = lambda d: {v["posting_id"] for v in report_of(d)["vacancies"]}
-    assert ids(day2) - ids(day1) == {"z"}
-    with pytest.raises(SystemExit):             # re-initializing an existing day is refused
-        run_cli(cli_inputs, day1, Feed(DAY1), init=True)
 
 
 # --- acceptance status: collection complete is not acceptance ready -----------------------------
@@ -798,3 +816,233 @@ def test_acceptance_check_rejects_a_wrong_invocation_count_and_missing_input(cli
     out = accepted_bundle(cli_inputs)
     assert acceptance_check.main(["--bundle-dir", str(out), "--expect-invocations", "1"]) == 1
     assert acceptance_check.main(["--bundle-dir", str(tmp_path / "missing")]) == 2
+
+
+@pytest.mark.parametrize("sia_total", [2, 101])
+def test_dec_a08_default_scope_and_bounded_collection(
+    cli_inputs, sia_total
+):
+    sia_ids = [
+        f"s{n:03d}" for n in range(sia_total)
+    ]
+    pages = {
+        (DEVO, "nl", 0): feed(
+            "NL", total=1, ids=("d1",), tenant=DEVO
+        ),
+        ("Sia", "nl", 0): feed(
+            "NL", total=sia_total,
+            ids=sia_ids[:100], tenant="Sia"
+        ),
+    }
+
+    if sia_total > 100:
+        pages[("Sia", "nl", 100)] = feed(
+            "NL", offset=100, total=sia_total,
+            ids=sia_ids[100:], tenant="Sia"
+        )
+
+    transport = Feed(pages)
+    out = cli_inputs[2] / "dec-a08"
+
+    assert run_cli(
+        cli_inputs, out, transport,
+        init=True, max_pages=5
+    ) == 0
+
+    expected = [
+        live_page_url(DEVO, "NL", 0),
+        live_page_url("Sia", "NL", 0),
+    ]
+
+    if sia_total > 100:
+        expected.append(
+            live_page_url("Sia", "NL", 100)
+        )
+
+    expected.extend([
+        live_page_url(DEVO, "NL", 0),
+        live_page_url("Sia", "NL", 0),
+    ])
+
+    assert transport.urls == expected
+    assert len(transport.urls) <= 5
+
+    report = report_of(out)
+
+    assert report["network_requests"] == len(expected)
+    assert report["request_accounting"]["budget"] == 5
+    assert report["acceptance"]["ready"] is True
+    assert report["execution_authorized"] is False
+
+    assert {
+        (p["tenant"], p["country"])
+        for p in report["coverage"]["pairs"]
+        if p["status"] != "not_approved"
+    } == {(DEVO, "NL"), ("Sia", "NL")}
+
+    projected = project_for_application_bridge(report)
+
+    assert projected["listings_kept"] == 1 + sia_total
+    assert {
+        v["tenant"] for v in projected["vacancies"]
+    } == {DEVO, "Sia"}
+
+    silent = Feed({})
+    assert run_cli(cli_inputs, out, silent) == 0
+    assert silent.urls == []
+
+
+def test_dec_a08_refuses_second_output_after_five_attempts(cli_inputs):
+    root = cli_inputs[2]
+    ids = [f"d{n:03d}" for n in range(450)]
+    pages = {(DEVO, "nl", offset): feed("NL", offset, 450, ids[offset:offset + 100], tenant=DEVO)
+             for offset in range(0, 450, 100)}
+    transport = Feed(pages)
+    assert run_cli(cli_inputs, root / "first", transport, init=True) == 3
+    bundle = root / "first" / store.BUNDLE_NAME
+    stale = bundle.read_bytes()
+    shutil.copytree(root / "first", root / "copied")
+    assert run_cli(cli_inputs, root / "first", transport) == 3
+    assert len(transport.urls) == 5
+    for directory, initialize in (("other", True), ("copied", False), ("first", True)):
+        with pytest.raises(SystemExit):
+            run_cli(cli_inputs, root / directory, transport, init=initialize)
+    bundle.write_bytes(stale)
+    with pytest.raises(SystemExit):
+        run_cli(cli_inputs, root / "first", transport)
+    assert len(transport.urls) == 5
+
+
+@pytest.mark.parametrize("missing", [store._LIVE_CLAIM_NAME, store._LOCK_NAME])
+def test_dec_a08_missing_canonical_state_blocks_resume_and_initialization(cli_inputs, missing):
+    root = cli_inputs[2]
+    transport = Feed({(DEVO, "nl", 0): feed("NL")})
+    assert run_cli(cli_inputs, root / "first", transport, init=True, max_pages=1) == 3
+    (store._live_operation_directory() / missing).unlink()
+    with pytest.raises(SystemExit):
+        run_cli(cli_inputs, root / "first", transport)
+    with pytest.raises(SystemExit):
+        run_cli(cli_inputs, root / "other", transport, init=True)
+    assert len(transport.urls) == 1
+
+
+def test_dec_a08_canonical_state_is_synchronized_before_transport(cli_inputs, monkeypatch):
+    operation = store._live_operation_directory()
+    fsync = os.fsync
+    synced = []
+
+    def track_sync(fd):
+        fsync(fd)
+        info = os.fstat(fd)
+        synced.append((info.st_dev, info.st_ino))
+
+    def identity(path):
+        info = path.stat()
+        return info.st_dev, info.st_ino
+
+    feed_ = Feed({(DEVO, "nl", 0): feed("NL")})
+
+    def transport(url, headers, timeout):
+        claim = operation / store._LIVE_CLAIM_NAME
+        state = json.loads(claim.read_bytes())
+        assert state["evidence"]["in_flight"] == {"seq": 1, "reserved": 1}
+        assert synced.index(identity(operation.parent)) < synced.index(identity(claim))
+        assert synced.index(identity(claim)) < synced.index(identity(operation))
+        return feed_(url, headers, timeout)
+
+    monkeypatch.setattr(os, "fsync", track_sync)
+    assert run_cli(cli_inputs, cli_inputs[2] / "first", transport, init=True, max_pages=1) == 3
+    assert len(feed_.urls) == 1
+
+
+def test_dec_a08_canonical_parent_sync_failure_prevents_transport(cli_inputs, monkeypatch):
+    root = cli_inputs[2]
+    fsync = os.fsync
+
+    def fail_parent_sync(fd):
+        if os.path.samestat(os.fstat(fd), root.stat()):
+            raise OSError("simulated canonical parent sync failure")
+        fsync(fd)
+
+    transport = Feed({})
+    monkeypatch.setattr(os, "fsync", fail_parent_sync)
+    with pytest.raises(SystemExit):
+        run_cli(cli_inputs, root / "first", transport, init=True)
+    with pytest.raises(SystemExit):
+        run_cli(cli_inputs, root / "other", transport, init=True)
+    assert transport.urls == []
+
+
+def test_dec_a08_incomplete_reservation_publication_blocks_resume(cli_inputs, monkeypatch):
+    out = cli_inputs[2] / "first"
+    transport = Feed({(DEVO, "nl", 0): feed("NL")})
+    assert run_cli(cli_inputs, out, transport, init=True, max_pages=1) == 3
+    previous = bundle_of(out)["evidence"]
+
+    def fail_bundle_publish(*args):
+        raise OSError("simulated bundle publish failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_publish_bundle", fail_bundle_publish)
+        with pytest.raises(SystemExit):
+            run_cli(cli_inputs, out, transport, max_pages=1)
+
+    claim = store._live_operation_directory() / store._LIVE_CLAIM_NAME
+    assert json.loads(claim.read_bytes())["evidence"]["in_flight"] == {"seq": 2, "reserved": 1}
+    assert bundle_of(out)["evidence"] == previous
+    with pytest.raises(SystemExit):
+        run_cli(cli_inputs, out, transport)
+    assert len(transport.urls) == 1
+
+
+def test_dec_a08_refuses_concurrent_initialization(cli_inputs, monkeypatch):
+    root = cli_inputs[2]
+    contender = Feed({})
+    publish = store._publish_file
+    raced = []
+
+    def publish_with_contender(directory_fd, name, raw):
+        if name == store._LIVE_CLAIM_NAME and not raced:
+            raced.append(name)
+            with (store._live_operation_directory() / store._LOCK_NAME).open("rb") as lock:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with pytest.raises(SystemExit):
+                run_cli(cli_inputs, root / "other", contender, init=True)
+        publish(directory_fd, name, raw)
+
+    monkeypatch.setattr(store, "_publish_file", publish_with_contender)
+    assert run_cli(cli_inputs, root / "first", Feed({(DEVO, "nl", 0): feed("NL")}),
+                   init=True, max_pages=1) == 3
+    assert raced == [store._LIVE_CLAIM_NAME]
+    assert contender.urls == []
+
+
+@pytest.mark.parametrize("tenant,country", [(KPMG, "NL"), (DEVO, "IE"), ("Sia", "IE")])
+def test_dec_a08_does_not_recheck_outside_approved_pairs(tenant, country):
+    cursor = Cursor(tenant, country, offset=1, total=1, seen=("a",), status="complete", first_page_size=1)
+    transport = Feed({})
+    conn = carrier(transport)
+    assert recheck_first_page(cursor, conn, conn.begin_employer)["reason"] == "outside_approved_scope"
+    assert transport.urls == []
+
+
+@pytest.mark.parametrize("ids,status", [(("a",), "drift"), (("a", "b"), "stable"), (("a", "b", "c"), "drift")])
+def test_dec_a08_recheck_uses_original_short_page_boundary(cli_inputs, ids, status):
+    root = cli_inputs[2]
+    out = root / "partial"
+    transport = Feed({(DEVO, "nl", 0): feed("NL", total=3, ids=("a", "b"), tenant=DEVO)})
+    assert run_cli(cli_inputs, out, transport, init=True, max_pages=1) == 3
+    resumed = Feed({(DEVO, "nl", 0): feed("NL", total=3, ids=ids, tenant=DEVO),
+                    (DEVO, "nl", 2): feed("NL", offset=2, total=3, ids=("c",), tenant=DEVO),
+                    ("Sia", "nl", 0): feed("NL")})
+    assert run_cli(cli_inputs, out, resumed) == (0 if status == "stable" else 1)
+    assert report_of(out)["snapshot_consistency"]["first_page_rechecks"][0]["status"] == status
+
+
+def test_dec_a08_recheck_without_original_boundary_fails_closed():
+    cursor = Cursor(DEVO, "NL", offset=3, total=3, seen=("a", "b", "c"), status="complete")
+    transport = Feed({(DEVO, "nl", 0): feed("NL", total=3, ids=("a", "b"), tenant=DEVO)})
+    conn = carrier(transport)
+    assert recheck_first_page(cursor, conn, conn.begin_employer)["status"] == "unreadable"
+    assert transport.urls == []

@@ -1,5 +1,36 @@
 # FUNCTION-02: Listing Collection
 
+## Current scope update — DEC-A08 (2 Dec 2026)
+
+The owner approved Devoteam/NL and Sia/NL only for one
+bounded live collection operation. The default allowlist
+replaces the previous KPMGNederland/NL pilot scope.
+The cumulative operation budget and per-invocation ceiling
+remain five GET attempts, including failures.
+
+R3 keeps the authoritative request ledger with the owner-only claim and lock
+in the OS account's `~/.local/state/ejs-dec-a08` directory. The claim binds
+the operation to its original output directory and inputs.
+The state parent must already exist and pass the private directory checks.
+Initialization synchronizes the canonical directory entry and each reservation
+before transport. Resume requires matching canonical and bundle evidence.
+An interrupted reservation is charged in full. Missing state or a stale bundle
+blocks resume. Keep the canonical state intact for the lifetime of DEC-A08.
+The accounting guarantee assumes the trusted canonical state survives intact.
+An R2 claim lacks the request ledger required for R3 resume.
+First-page rechecks run only for the two approved pairs. Collection records
+the original first-page length so rechecks can compare the full ordered
+sequence, including when the provider paginates with a short page.
+Missing first-page evidence prevents a stable result.
+No redirects, authentication, form access, upload or submit.
+Live execution requires completed QA and CI and STOP remains
+present.
+
+The original KPMG pilot documentation below is historical.
+Its employer-specific acceptance checker remains historical
+and must not be used to certify the DEC-A08 bundle.
+
+
 Base: consolidation PR #132 (`2f898d4`). Tracking: Issue #79. Scope: function 02 only. Nothing here
 submits, writes forms, uploads candidate data or touches runtime, STOP, ledger or policy files.
 
