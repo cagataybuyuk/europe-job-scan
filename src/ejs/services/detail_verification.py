@@ -38,7 +38,7 @@ from ejs.services.application_bridge import observe_posting_detail
 from ejs.services.criteria_loader import Criteria
 from ejs.services.discovery import DiscoveryError
 from ejs.services.execution_manifest import validate_apply_url
-from ejs.services.f05_capture_transport import CaptureFrame, CaptureFramingError
+from ejs.services.f05_capture_transport import CaptureFramingError, ResponseFrame
 from ejs.services.http_carrier import HttpCarrier
 from ejs.services.suitability import (AUTHORITY as F04_AUTHORITY, ROW_FIELDS, SCHEMA as F04_SCHEMA, evaluate_report,
                                       canon_country, canonical_sha256)
@@ -351,7 +351,7 @@ def reserve_budget(budget_dir: Path, allowlist: Mapping[str, Any], *, now: Calla
 def request_details(allowlist: Mapping[str, Any], carrier: HttpCarrier, *, now: Callable[[], datetime],
                     on_start: Callable[[dict], None] | None = None,
                     on_finish: Callable[[dict, bytes | None], None] | None = None,
-                    take_frame: Callable[[str], CaptureFrame | None] | None = None) -> list[dict[str, Any]]:
+                    take_frame: Callable[[str], ResponseFrame | None] | None = None) -> list[dict[str, Any]]:
     """One GET per allowlisted URL, in allowlist order, through the carrier. Never anything else.
 
     ``on_start`` runs (and must succeed) before each request, ``on_finish`` right after the response arrives and
@@ -415,7 +415,7 @@ def request_details(allowlist: Mapping[str, Any], carrier: HttpCarrier, *, now: 
         if take_frame is not None and obs["attempted"] == 1:
             frame = take_frame(target["detail_url"])
             if (frame is not None and obs["outcome"] == "ok" and obs["http_status"] == 200
-                    and obs["raw"] is not None and frame.declared_bytes == len(obs["raw"])):
+                    and obs["raw"] is not None and frame.body_bytes == len(obs["raw"])):
                 obs["http_capture"] = frame.record()
         if obs["raw"] is not None:
             obs["response_sha256"] = sha256(obs["raw"]).hexdigest()

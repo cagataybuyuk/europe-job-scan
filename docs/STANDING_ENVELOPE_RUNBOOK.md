@@ -134,7 +134,10 @@ and run completion. Treat an archive and pins made together after sharing as unp
 
 The offline `build_qualification_source_record` helper compares the protected pins against the original
 allowlist, journal, evidence manifest and exact raw detail. Supply the exact manifest target and UTC
-review time. Use only the independently retained pins. The helper returns bytes for review and writes
+review time. Use only the independently retained pins. The helper, standing admission and evidence review
+validate the exact capture fields for V1 Content-Length or V2 HTTP/1.1 chunked framing. The protected receipt
+binds the collector's completed measurement. For V2, the measured count and digest come from the same
+decoded body stored in the raw detail file. The helper returns bytes for review and writes
 nothing. Preserve the original capture files. The owner uses the existing stopped-engine publication
 procedure to publish those exact bytes below the fixed approval root at `qualification_record_name(target)`.
 Stage and compare bytes before atomic rename. The observation and its ancestors must be root-owned and

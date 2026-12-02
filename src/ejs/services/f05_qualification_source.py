@@ -15,7 +15,7 @@ from ejs.services.detail_verification import (
 from ejs.services.execution_manifest import (
     _HEX_64, _exact_object, _finite_float, _reject_constant, _unique_pairs, _utc, _validate_target,
 )
-from ejs.services.f05_capture_transport import CAPTURE_SCHEMA, HTTP_VERSIONS
+from ejs.services.f05_capture_transport import CAPTURE_SCHEMA, CHUNKED_CAPTURE_SCHEMA, HTTP_VERSIONS
 from ejs.services.private_source_files import _read_sources
 from ejs.services.suitability_evidence import MAX_DETAIL_BYTES
 
@@ -26,7 +26,7 @@ INCOMPLETE = "qualification_evidence_incomplete"
 TRUNCATED = "qualification_evidence_truncated"
 
 _IDENTITY = frozenset({"ats_family", "company", "posting_id", "requisition_id", "apply_url"})
-_CAPTURE_KEYS = frozenset({"schema_version", "http_version", "framing", "declared_bytes"})
+_CAPTURE_KEYS = frozenset({"schema_version", "http_version", "framing"})
 _RECORD_KEYS = _IDENTITY | {
     "schema_version", "evidence_origin", "detail_url", "capture_run_id", "allowlist_sha256",
     "sequence", "requested_at", "observed_at", "source_reviewed_at", "http_status",
@@ -72,11 +72,18 @@ def _digest(value: object) -> bool:
 
 
 def _check_http(record: object, status: object, size: object) -> None:
-    doc = _exact_object(record, _CAPTURE_KEYS)
-    _require(type(status) is int and status == 200 and doc["schema_version"] == CAPTURE_SCHEMA
-             and doc["http_version"] in HTTP_VERSIONS and doc["framing"] == "content-length"
-             and type(size) is int and 0 < size <= MAX_DETAIL_BYTES
-             and type(doc["declared_bytes"]) is int and doc["declared_bytes"] == size)
+    _require(type(status) is int and status == 200 and type(size) is int and 0 < size <= MAX_DETAIL_BYTES)
+    _require(type(record) is dict)
+    if record.get("schema_version") == CAPTURE_SCHEMA:
+        doc = _exact_object(record, _CAPTURE_KEYS | {"declared_bytes"})
+        _require(doc["http_version"] in HTTP_VERSIONS and doc["framing"] == "content-length")
+        measured = doc["declared_bytes"]
+    else:
+        doc = _exact_object(record, _CAPTURE_KEYS | {"decoded_bytes"})
+        _require(doc["schema_version"] == CHUNKED_CAPTURE_SCHEMA
+                 and doc["http_version"] == "HTTP/1.1" and doc["framing"] == "chunked")
+        measured = doc["decoded_bytes"]
+    _require(type(measured) is int and measured == size)
 
 
 def _check_capture_id(run_id: object, digest: object, sequence: object) -> None:
