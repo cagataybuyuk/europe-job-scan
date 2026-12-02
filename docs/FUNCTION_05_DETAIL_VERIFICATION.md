@@ -134,8 +134,8 @@ requires new lineage and review, not reuse of an earlier approval.
   made from other data is refused (`F04_REPORT_NOT_FROM_PINNED_F02_DATA`). The lineage is part of the digest-approved
   allowlist, and the re-evaluation runs over the pinned projection, not over the report's own rows.
 * **Attempt evidence.** `attempt-journal.jsonl` (fsync per line, never rewritten): `attempt_started` is written before each
-  request, `attempt_finished` right after the response with actual HTTP status, request time, completion time, duration,
-  byte count and SHA-256 of the body; the raw body is stored immediately, before analysis. An interruption leaves a started
+  request. `attempt_finished` records the HTTP status or failure label, request time, completion time, duration, and the byte
+  count and SHA-256 of any captured body. The raw body is stored immediately, before analysis. An interruption leaves a started
   record without a finished one (uncertain) and the evidence collected so far.
 
 ### HTTP capture evidence for Route B
@@ -145,6 +145,15 @@ or HTTP/1.1 final `200` responses with a single positive decimal Content-Length 
 It checks the original protocol token and framing before a bounded read, then requires the actual length to
 match. Transfer-Encoding, range responses, non-identity encoding, malformed framing, early EOF and interrupted
 reads cannot produce capture evidence. A JSON prefix or a digest alone never counts as a capture.
+
+For a capture framing rejection, the private `attempt_finished` journal event also includes `capture_rejection`.
+Its `reason` is a fixed code such as `missing_content_length`, `transfer_encoding_present`, or `body_length_mismatch`.
+It reports the first rejecting check. A single multipart byte-range content type takes precedence over generic
+header defects. The Transfer-Encoding check precedes the Content-Length checks.
+Its optional `http_status` is the numeric status parsed for that response. The existing `detail_http_incomplete`
+classification remains. The diagnostic excludes raw header values, reason phrases, response bytes and exception text.
+Successful captures and generic transport errors omit the field. Independent verification still requires complete
+capture evidence and the owner's separately retained receipt.
 
 `capture_run_id` identifies a measured run. Its journal finish event and manifest entry retain
 `EJS-F05-HTTP-CAPTURE-1`, the original HTTP version, framing, declared bytes, measured bytes and raw digest.

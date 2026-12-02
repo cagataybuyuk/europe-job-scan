@@ -38,7 +38,7 @@ from ejs.services.application_bridge import observe_posting_detail
 from ejs.services.criteria_loader import Criteria
 from ejs.services.discovery import DiscoveryError
 from ejs.services.execution_manifest import validate_apply_url
-from ejs.services.f05_capture_transport import CaptureFrame
+from ejs.services.f05_capture_transport import CaptureFrame, CaptureFramingError
 from ejs.services.http_carrier import HttpCarrier
 from ejs.services.suitability import (AUTHORITY as F04_AUTHORITY, ROW_FIELDS, SCHEMA as F04_SCHEMA, evaluate_report,
                                       canon_country, canonical_sha256)
@@ -395,12 +395,15 @@ def request_details(allowlist: Mapping[str, Any], carrier: HttpCarrier, *, now: 
         if on_start:
             on_start({"event": "attempt_started", "sequence": target["sequence"], "detail_url": target["detail_url"],
                       "requested_at": obs["requested_at"]})
+        capture_rejection = None
         try:
             observe_posting_detail(w2, guarded)
         except DetailVerificationError:
             raise
         except DiscoveryError as exc:
             obs["outcome"] = exc.kind
+            if isinstance(exc, CaptureFramingError):
+                capture_rejection = exc.diagnostic()
         except Exception as exc:  # noqa: BLE001 - recorded, never retried
             obs["outcome"] = f"error_{type(exc).__name__}"
         finished = now()
@@ -424,6 +427,7 @@ def request_details(allowlist: Mapping[str, Any], carrier: HttpCarrier, *, now: 
                        "http_status": obs["http_status"], "response_bytes": obs["response_bytes"],
                        "response_sha256": obs["response_sha256"], "requested_at": obs["requested_at"],
                        "completed_at": obs["observed_at"], "duration_ms": obs["duration_ms"],
+                       **({"capture_rejection": capture_rejection} if capture_rejection is not None else {}),
                        **({"http_capture": obs["http_capture"]} if "http_capture" in obs else {})}, obs["raw"])
         obs["facts"] = analyze(obs)
         if obs["raw"] is not None and obs["facts"]["identity"] != "bound":
