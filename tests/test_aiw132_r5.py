@@ -5,6 +5,7 @@ from copy import deepcopy
 from dataclasses import replace
 from datetime import timedelta
 from html import escape
+from http.client import HTTPResponse
 import io
 import json
 from types import SimpleNamespace
@@ -142,12 +143,33 @@ def bind_capture(folder, allow, target, raw, *, archive_journal=None, archive_ma
     ), raw)
 
 
-@pytest.mark.parametrize("variant", (
-    "short", "partial", "range", "multipart", "too-large", "timeout", "no-length",
-    "duplicate", "comma", "both-framing", "bad-version", "chunked", "short-chunked",
-    "bad-length", "gzip", "empty-transfer", "empty", "folded-length", "folded-short",
+@pytest.mark.parametrize(("variant", "reason", "status"), (
+    ("short", "body_length_mismatch", 200),
+    ("partial", "unexpected_success_status", 206),
+    ("range", "content_range_present", 200),
+    ("multipart", "multipart_byte_ranges", 200),
+    ("too-large", "content_length_out_of_bounds", 200),
+    ("timeout", None, None),
+    ("no-length", "missing_content_length", 200),
+    ("duplicate", "multiple_content_lengths", 200),
+    ("comma", "invalid_content_length", 200),
+    ("both-framing", "transfer_encoding_present", 200),
+    ("bad-version", "unsupported_http_version", 200),
+    ("chunked", "transfer_encoding_present", 200),
+    ("short-chunked", "transfer_encoding_present", 200),
+    ("bad-length", "invalid_content_length", 200),
+    ("gzip", "non_identity_content_encoding", 200),
+    ("empty-transfer", "transfer_encoding_present", 200),
+    ("empty", "content_length_out_of_bounds", 200),
+    ("folded-length", "folded_line", 200),
+    ("folded-short", "folded_line", 200),
+    ("malformed-headers", "malformed_headers", 200),
+    ("duplicate-encoding", "multiple_content_encodings", 200),
+    ("duplicate-type", "multiple_content_types", 200),
+    ("unparsed-status", "folded_line", None),
+    ("unparsed-after-continue", "folded_line", None),
 ))
-def test_Y2_Y3_invalid_http_never_produces_capture(capture, variant):
+def test_Y2_Y3_invalid_http_never_produces_capture(capture, variant, reason, status):
     options = {
         "short": dict(headers=lambda n: f"Content-Length: {n + 20}\r\n"),
         "partial": dict(status="206 Partial Content"),
@@ -170,13 +192,50 @@ def test_Y2_Y3_invalid_http_never_produces_capture(capture, variant):
         "empty": dict(headers=lambda n: "Content-Length: 0\r\n", payload=lambda raw: b""),
         "folded-length": dict(headers=lambda n: f"Content-Length:\r\n {n}\r\n"),
         "folded-short": dict(headers=lambda n: f"Content-Length:\r\n\t{n + 1}\r\n"),
+        "malformed-headers": dict(headers=lambda n: f"Content-Length: {n}\r\nMissing-colon\r\n"),
+        "duplicate-encoding": dict(headers=lambda n: f"Content-Length: {n}\r\n"
+                                   "Content-Encoding: identity\r\nContent-Encoding: identity\r\n"),
+        "duplicate-type": dict(headers=lambda n: f"Content-Length: {n}\r\n"
+                                "Content-Type: application/json\r\nContent-Type: application/json\r\n"),
+        "unparsed-status": dict(protocol=" HTTP/1.1"),
+        "unparsed-after-continue": dict(status="100 Continue\r\n\r\n HTTP/1.1 200 OK"),
     }
     folder, allow, target, raw = capture(**options[variant])
     assert not list((folder / "raw").iterdir())
     entry, = json.loads((folder / "evidence-manifest.json").read_bytes())["entries"]
     assert entry["outcome"] != "ok" and entry["sha256"] is None and "http_capture" not in entry
+    assert "capture_rejection" not in entry
+    _, _, finish, _ = map(json.loads, (folder / "attempt-journal.jsonl").read_bytes().splitlines())
+    assert finish["event"] == "attempt_finished"
+    assert finish["response_bytes"] == 0 and finish["response_sha256"] is None
+    assert finish["stored_as"] is None and "http_capture" not in finish
+    if reason is None:
+        assert finish["outcome"] == "discovery_error" and finish["http_status"] == "error"
+        assert "capture_rejection" not in finish
+    else:
+        assert finish["outcome"] == finish["http_status"] == "detail_http_incomplete"
+        expected = {"reason": reason}
+        if status is not None:
+            expected["http_status"] = status
+        assert finish["capture_rejection"] == expected
     with pytest.raises(PermissionError):
         bind_capture(folder, allow, target, raw)
+
+
+def test_capture_rejection_does_not_expose_wire_values(capture, capsys):
+    folder, _, _, _ = capture(
+        status="200 private-status-phrase",
+        headers=lambda size: f"Content-Length: {size}\r\nContent-Encoding: private-encoding-value\r\n"
+        "Set-Cookie: private-cookie-value\r\n",
+        payload=lambda _: b"private-response-body",
+    )
+    _, _, finish, _ = map(json.loads, (folder / "attempt-journal.jsonl").read_bytes().splitlines())
+    assert finish["capture_rejection"] == {"reason": "non_identity_content_encoding", "http_status": 200}
+    stdout, stderr = capsys.readouterr()
+    saved = b"\n".join(path.read_bytes() for path in folder.rglob("*") if path.is_file())
+    for value in ("private-status-phrase", "private-encoding-value", "private-cookie-value", "private-response-body"):
+        assert value.encode() not in saved
+        assert value not in stdout and value not in stderr
 
 
 @pytest.mark.parametrize("protocol", ("HTTP/1.0", "HTTP/1.1"))
@@ -189,6 +248,7 @@ def test_Y2_complete_http_produces_bound_capture(capture, protocol, at_limit):
     assert record["http_capture"]["http_version"] == protocol
     assert record["body_bytes"] == record["http_capture"]["declared_bytes"] == len(raw)
     assert record["detail_sha256"] == digest(raw)
+    assert b"capture_rejection" not in (folder / "attempt-journal.jsonl").read_bytes()
     assert (folder / "raw" / f"{target['company']}__{target['posting_id']}.json").read_bytes() == raw
 
 
@@ -745,20 +805,26 @@ def test_Y4_torn_journal_and_torn_raw_are_refused(capture):
         bind_capture(folder, allow, target, detail, archive_journal=journal[:-3])
 
 
-@pytest.mark.parametrize("protocol", ("HTTP/1.1", "HTTP/1.9"))
-def test_Y2_Y3_actual_urllib_handler_preserves_wire_protocol(monkeypatch, protocol):
+@pytest.mark.parametrize(("protocol", "response_class", "reason"), (
+    ("HTTP/1.1", DetailResponse, None),
+    ("HTTP/1.9", DetailResponse, "unsupported_http_version"),
+    ("HTTP/1.1", HTTPResponse, "unmeasured_response"),
+))
+def test_Y2_Y3_actual_urllib_handler_preserves_wire_protocol(monkeypatch, protocol, response_class, reason):
     wire = _Socket(f"{protocol} 200 OK\r\nContent-Length: 00000002\r\n\r\n{{}}".encode())
     connection_socket = SimpleNamespace(makefile=wire.makefile, sendall=lambda data: None, close=lambda: None)
     monkeypatch.setattr(_DetailConnection, "connect",
                         lambda connection: setattr(connection, "sock", connection_socket))
+    monkeypatch.setattr(_DetailConnection, "response_class", response_class)
     transport = F05CaptureTransport()
     url = dv.detail_url("ExampleCo", "744000000000001")
-    if protocol == "HTTP/1.1":
+    if reason is None:
         assert transport(url, {}, 1) == (200, b"{}")
         assert transport.take_frame(url).http_version == protocol
     else:
-        with pytest.raises(CaptureFramingError):
+        with pytest.raises(CaptureFramingError) as rejected:
             transport(url, {}, 1)
+        assert rejected.value.diagnostic() == {"reason": reason, "http_status": 200}
         assert transport.take_frame(url) is None
 
 
